@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Practice Desk — Document Intelligence for Accountants</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+
+  <!-- AUTH VIEW -->
+  <div id="auth-view" class="hidden">
+    <div class="auth-grid">
+      <div class="card">
+        <div class="brand-row">
+          <div class="brand-mark">PD</div>
+          <div>
+            <h2 style="margin:0;font-size:19px;">Practice Desk</h2>
+            <div class="muted small">Multi-Tenant Document Intelligence for Accountants</div>
+          </div>
+        </div>
+
+        <div class="auth-tabs">
+          <button id="tab-btn-login" class="btn-primary btn-sm" onclick="switchAuthTab('login')">Sign In</button>
+          <button id="tab-btn-signup" class="btn-sm" onclick="switchAuthTab('signup')">Create New Practice (Signup)</button>
+        </div>
+
+        <div id="auth-error" class="alert alert-err hidden"></div>
+
+        <form id="login-form" onsubmit="handleLogin(event)">
+          <div class="form-group">
+            <label>Email</label>
+            <input id="login-email" type="email" required placeholder="owner@apex-demo.test" />
+          </div>
+          <div class="form-group">
+            <label>Password</label>
+            <input id="login-password" type="password" required placeholder="••••••••" />
+          </div>
+          <button type="submit" class="btn-primary" style="width:100%;justify-content:center;">Sign In</button>
+        </form>
+
+        <form id="signup-form" class="hidden" onsubmit="handleSignup(event)">
+          <div class="alert alert-info small" style="margin-bottom:10px;">
+            Self-serve signup always provisions a <strong>brand-new isolated firm</strong> (including 1-person solo practices). It never attaches you to an existing firm.
+          </div>
+          <div class="form-group">
+            <label>Practice / Firm Name</label>
+            <input id="su-firm" required placeholder="e.g. Patel Solo CPA Practice" />
+          </div>
+          <div class="form-group">
+            <label>Your Full Name</label>
+            <input id="su-name" required placeholder="e.g. Priya Patel" />
+          </div>
+          <div class="form-group">
+            <label>Work Email</label>
+            <input id="su-email" type="email" required placeholder="priya@patel-cpa.test" />
+          </div>
+          <div class="form-group">
+            <label>Password (min 8 chars)</label>
+            <input id="su-pass" type="password" minlength="8" required />
+          </div>
+          <div class="form-group">
+            <label>First Client Workspace (optional)</label>
+            <input id="su-client" placeholder="e.g. Harbor Logistics" />
+          </div>
+          <button type="submit" class="btn-primary" style="width:100%;justify-content:center;">Create Practice &amp; Sign In</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">Demo Accounts (Two Independent Firms)</h3>
+        <p class="muted small" style="margin-top:0;">
+          Click any seeded account to test cross-firm isolation, same-firm unassigned workspace denial, and client-user boundaries.
+        </p>
+        <div id="demo-accounts-list"><span class="muted small">Loading demo accounts…</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN APP VIEW -->
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark" style="width:28px;height:28px;font-size:13px;">PD</div>
+        <strong>Practice Desk</strong>
+        <span class="firm-pill" id="top-firm-name">—</span>
+        <span class="muted small" style="color:#94a3b8;">Client:</span>
+        <select id="client-switcher" onchange="onClientChange(this.value)"></select>
+        <span id="top-index-badge" class="badge badge-slate">v0</span>
+        <span id="top-quota-badge" class="badge badge-slate">0 / 50 docs</span>
+      </div>
+      <div class="topbar-right">
+        <span id="top-user-info" class="small" style="color:#e2e8f0;"></span>
+        <span id="top-role-badge" class="badge badge-blue"></span>
+        <button class="btn-ghost btn-sm" onclick="handleLogout()">Sign Out</button>
+      </div>
+    </header>
+
+    <nav class="nav-tabs">
+      <button class="nav-tab active" data-tab="docs" onclick="switchTab('docs')">Documents &amp; Queue</button>
+      <button class="nav-tab" data-tab="inspector" onclick="switchTab('inspector')">Extraction Inspector &amp; Evidence Viewer</button>
+      <button class="nav-tab" data-tab="chat" onclick="switchTab('chat')">Evidence Chat</button>
+      <button class="nav-tab admin-only hidden" data-tab="firm" onclick="switchTab('firm')">Firm &amp; Access</button>
+      <button class="nav-tab admin-only hidden" data-tab="ops" onclick="switchTab('ops')">Ops &amp; Telemetry</button>
+    </nav>
+
+    <main class="main-wrap">
+      <div id="global-banner" class="alert hidden"></div>
+
+      <!-- TAB 1: DOCUMENTS -->
+      <section id="panel-docs">
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+            <div>
+              <h3 style="margin:0;">Upload Client Paperwork</h3>
+              <div class="muted small">Accepts PDF (up to 60 pages), PNG, JPEG · Max 25 MB/file · Max 50 docs/workspace · Exact-bytes deduplicated</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label class="small muted">Demo fault hook:</label>
+              <select id="fault-inject-select" title="Optional test hook to prove safe transient-error retry">
+                <option value="">None (normal)</option>
+                <option value="extraction">Fail attempt 1 @ extraction</option>
+                <option value="indexing">Fail attempt 1 @ indexing</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="dropzone" class="dropzone" onclick="document.getElementById('file-input').click()">
+            <strong>Drop PDF / PNG / JPEG files here</strong> or click to browse (batch upload supported)
+            <div class="muted small" style="margin-top:4px;">Uploads acknowledge immediately (HTTP 202) and process in an isolated background worker process.</div>
+            <input id="file-input" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" class="hidden" onchange="uploadFiles(this.files)" />
+          </div>
+          <div id="upload-feedback" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+            <h3 style="margin:0;">Workspace Documents (<span id="docs-client-title">—</span>)</h3>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span id="poll-indicator" class="small muted"></span>
+              <button class="btn-sm" onclick="refreshDocuments()">Refresh</button>
+            </div>
+          </div>
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Document</th>
+                  <th>Type</th>
+                  <th>Pages</th>
+                  <th>Status / Stage</th>
+                  <th>Route &amp; Audit</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="docs-tbody">
+                <tr><td colspan="6" class="muted">Select a client workspace to view documents.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: EXTRACTION INSPECTOR -->
+      <section id="panel-inspector" class="hidden">
+        <div id="inspector-empty" class="card muted">
+          Select any processed document from <strong>Documents &amp; Queue</strong> (or click a citation in <strong>Evidence Chat</strong>) to inspect its structured extraction, tables, warnings, and page bounding boxes.
+        </div>
+
+        <div id="inspector-content" class="hidden">
+          <div class="card" style="margin-bottom:14px;padding:12px 16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <strong id="insp-filename" style="font-size:15px;">—</strong>
+                <span id="insp-badges" style="margin-left:8px;"></span>
+                <div class="muted small mono" id="insp-meta"></div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn-sm" onclick="copyCitationLink()">Copy Deep Link</button>
+                <a id="insp-export-link" class="btn btn-sm" target="_blank" rel="noopener">Export JSON</a>
+                <button class="btn-sm" onclick="retryCurrentDoc()">Re-run / Retry</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="inspector-grid">
+            <!-- Left: Rendered Page + SVG Overlays -->
+            <div class="card" style="padding:14px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <button class="btn-sm" onclick="changeInspPage(-1)">◀ Prev</button>
+                  <span id="insp-page-label" class="small" style="font-weight:600;">Page 1 of 1</span>
+                  <button class="btn-sm" onclick="changeInspPage(1)">Next ▶</button>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;font-size:12px;">
+                  <label><input type="checkbox" id="ov-fields" checked onchange="renderPageOverlay()" /> Fields/Rows</label>
+                  <label><input type="checkbox" id="ov-flags" checked onchange="renderPageOverlay()" /> Flags/Notes</label>
+                </div>
+              </div>
+
+              <div class="page-stage" id="page-stage">
+                <img id="insp-page-img" alt="Document page preview" />
+                <svg id="insp-page-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+              </div>
+              <div class="small muted" style="margin-top:8px;display:flex;gap:12px;flex-wrap:wrap;">
+                <span><strong style="color:#2563eb;">■</strong> Digital PDF exact box</span>
+                <span><strong style="color:#7c3aed;">╍</strong> Vision approx. box</span>
+                <span><strong style="color:#d97706;">■</strong> Handwritten note</span>
+                <span><strong style="color:#dc2626;">■</strong> Flagged illegible</span>
+                <span><strong style="color:#ca8a04;">■</strong> Active focus</span>
+              </div>
+            </div>
+
+            <!-- Right: Structured Data / Tables / Transcription / Warnings -->
+            <div class="card" style="padding:14px;">
+              <div class="subtabs">
+                <button class="subtab active" data-sub="structured" onclick="switchInspSub('structured')">Structured &amp; Audit</button>
+                <button class="subtab" data-sub="tables" onclick="switchInspSub('tables')">Tables</button>
+                <button class="subtab" data-sub="text" onclick="switchInspSub('text')">Page Transcription</button>
+                <button class="subtab" data-sub="warnings" onclick="switchInspSub('warnings')">Warnings &amp; Job Trail</button>
+              </div>
+              <div id="insp-sub-body"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: EVIDENCE CHAT -->
+      <section id="panel-chat" class="hidden">
+        <div class="chat-grid">
+          <div class="card" style="padding:14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+              <strong class="small">Client Sessions</strong>
+              <button class="btn-sm btn-primary" onclick="startNewChat()">+ New</button>
+            </div>
+            <div class="muted small" style="margin-bottom:8px;">Isolated strictly to <strong id="chat-client-label">—</strong>.</div>
+            <div id="chat-sessions-list"></div>
+          </div>
+
+          <div class="card" style="padding:16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <label class="small" style="font-weight:600;">Scope:</label>
+                <select id="chat-doc-scope"></select>
+                <label class="small muted"><input type="checkbox" id="chat-nocache" /> Bypass cache</label>
+              </div>
+              <div id="chat-coverage-pill" class="small"></div>
+            </div>
+
+            <div id="sample-questions" class="sample-chips"></div>
+
+            <div id="chat-feed" class="chat-feed">
+              <div class="muted small">Ask a plain-language question about the Ready documents in this client workspace. Every answer cites verifiable source passages and page numbers.</div>
+            </div>
+
+            <form onsubmit="sendQuestion(event)" style="display:flex;gap:8px;">
+              <input id="chat-input" style="flex:1;" placeholder="Ask about suppliers, GSTINs, line items, reconciliation discrepancies, or contract deadlines…" required />
+              <button type="submit" id="chat-send-btn" class="btn-primary">Ask Evidence</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: FIRM & ACCESS (Owner/Admin only) -->
+      <section id="panel-firm" class="hidden">
+        <div class="two-col">
+          <div class="card">
+            <h3 style="margin-top:0;">Client Workspaces</h3>
+            <form onsubmit="handleCreateClient(event)" style="display:flex;gap:8px;margin-bottom:14px;">
+              <input id="new-client-name" style="flex:1;" placeholder="New client workspace name…" required />
+              <button type="submit" class="btn-primary">Create Client</button>
+            </form>
+            <div id="admin-clients-list"></div>
+          </div>
+
+          <div class="card">
+            <h3 style="margin-top:0;">Invite / Add Firm Member</h3>
+            <form onsubmit="handleCreateMember(event)">
+              <div class="form-group">
+                <label>Full Name</label>
+                <input id="m-name" required placeholder="e.g. Kiran Desai" />
+              </div>
+              <div class="form-group">
+                <label>Email</label>
+                <input id="m-email" type="email" required placeholder="kiran@firm.test" />
+              </div>
+              <div class="form-group">
+                <label>Temporary Password (min 8 chars)</label>
+                <input id="m-pass" type="password" minlength="8" required />
+              </div>
+              <div class="form-group">
+                <label>Role</label>
+                <select id="m-role">
+                  <option value="accountant">Accountant (assigned clients only)</option>
+                  <option value="client_user">Client User (upload &amp; chat in 1 client only)</option>
+                  <option value="admin">Firm Admin (all firm clients)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>Assigned Client Workspaces</label>
+                <div id="m-clients-checks" style="display:flex;flex-wrap:wrap;gap:10px;"></div>
+              </div>
+              <button type="submit" class="btn-primary">Add Member</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <h3 style="margin-top:0;">Firm Members &amp; Client Access Matrix</h3>
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr><th>Member</th><th>Email</th><th>Role</th><th>Assigned Client Workspaces</th></tr>
+              </thead>
+              <tbody id="admin-members-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: OPS & TELEMETRY (Owner/Admin only) -->
+      <section id="panel-ops" class="hidden">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+          <h3 style="margin:0;">Live Backlog, Query Latency &amp; Dependency Signals</h3>
+          <button class="btn-sm" onclick="loadOps()">Refresh Telemetry</button>
+        </div>
+        <div id="ops-body"><div class="card muted">Loading telemetry…</div></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

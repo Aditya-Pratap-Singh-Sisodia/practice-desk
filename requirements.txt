@@ -1,0 +1,17 @@
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+python-multipart==0.0.20
+SQLAlchemy==2.0.40
+psycopg[binary]==3.2.3
+pydantic==2.10.4
+pydantic-settings==2.7.0
+PyJWT==2.10.1
+bcrypt==4.2.1
+httpx==0.28.1
+PyMuPDF==1.25.1
+pdfplumber==0.11.4
+Pillow==11.0.0
+numpy==2.2.1
+pytesseract==0.3.13
+reportlab==4.2.5
+pytest==8.3.4
