@@ -1,4 +1,4 @@
-/* Practice Desk Frontend — vanilla JS SPA using httpOnly cookie JWT + CSRF header. */
+/* Practice Desk Frontend — High-craft accounting-SaaS SPA (httpOnly cookie JWT + CSRF). */
 "use strict";
 
 const state = {
@@ -12,10 +12,12 @@ const state = {
   inspectorDoc: null,
   inspectorPage: 1,
   inspectorSub: "structured",
-  activeHighlight: null, // { page_number, bbox, label }
+  inspectorZoom: 100,
+  activeHighlight: null,
   sessions: [],
   activeSessionId: null,
   messages: [],
+  isAsking: false,
 };
 
 // ----------------------------------------------------------------------------- helpers
@@ -43,7 +45,7 @@ function fmtNum(v) {
 function showBanner(msg, type = "info") {
   const el = document.getElementById("global-banner");
   el.className = "alert alert-" + type;
-  el.textContent = msg;
+  el.innerHTML = `<span>${esc(msg)}</span><button class="btn-sm" style="padding:2px 8px;background:rgba(255,255,255,0.65);" onclick="hideBanner()">✕</button>`;
   el.classList.remove("hidden");
 }
 function hideBanner() {
@@ -97,24 +99,41 @@ async function showAuthView() {
     const d = await api("/api/auth/demo-accounts");
     const box = document.getElementById("demo-accounts-list");
     if (!d.enabled || !d.accounts.length) {
-      box.innerHTML = '<div class="muted small">Demo accounts disabled. Use Sign Up to create a practice.</div>';
+      box.innerHTML = '<div class="muted small">Demo accounts disabled. Use New Practice Signup to create a firm.</div>';
       return;
     }
-    box.innerHTML = d.accounts
+    const byFirm = {};
+    for (const a of d.accounts) {
+      (byFirm[a.firm] = byFirm[a.firm] || []).push(a);
+    }
+    const roleColor = { owner: "badge-blue", admin: "badge-purple", accountant: "badge-green", client_user: "badge-amber" };
+    box.innerHTML = Object.entries(byFirm)
       .map(
-        (a) => `
-      <div class="demo-card">
-        <div>
-          <div><strong>${esc(a.full_name)}</strong> <span class="badge badge-blue">${esc(a.role)}</span></div>
-          <div class="small muted">${esc(a.firm)} · <span class="mono">${esc(a.email)}</span></div>
-          <div class="small muted">Workspaces: ${esc(a.assigned_clients.join(", "))}</div>
-        </div>
-        <button class="btn-sm btn-primary" onclick="demoLogin('${esc(a.email)}','${esc(d.demo_password)}')">Sign In</button>
-      </div>`
+        ([firmName, accs], idx) => `
+      <div class="firm-group-title">
+        <span>Tenant ${idx + 1} · ${esc(firmName)}</span>
+        <span class="mono" style="text-transform:none;">isolated</span>
+      </div>
+      ${accs
+        .map(
+          (a) => `
+        <div class="demo-card">
+          <div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <strong>${esc(a.full_name)}</strong>
+              <span class="badge ${roleColor[a.role] || "badge-slate"}">${esc(a.role)}</span>
+            </div>
+            <div class="mono muted" style="margin-top:2px;">${esc(a.email)}</div>
+            <div>${a.assigned_clients.map((w) => `<span class="ws-chip">${esc(w)}</span>`).join("")}</div>
+          </div>
+          <button class="btn-sm btn-primary" onclick="demoLogin('${esc(a.email)}','${esc(d.demo_password)}')">Enter →</button>
+        </div>`
+        )
+        .join("")}`
       )
       .join("");
   } catch {
-    document.getElementById("demo-accounts-list").textContent = "Could not load demo list.";
+    document.getElementById("demo-accounts-list").textContent = "Could not load demo accounts.";
   }
 }
 
@@ -122,8 +141,8 @@ function switchAuthTab(tab) {
   const isLogin = tab === "login";
   document.getElementById("login-form").classList.toggle("hidden", !isLogin);
   document.getElementById("signup-form").classList.toggle("hidden", isLogin);
-  document.getElementById("tab-btn-login").classList.toggle("btn-primary", isLogin);
-  document.getElementById("tab-btn-signup").classList.toggle("btn-primary", !isLogin);
+  document.getElementById("tab-btn-login").classList.toggle("active", isLogin);
+  document.getElementById("tab-btn-signup").classList.toggle("active", !isLogin);
   document.getElementById("auth-error").classList.add("hidden");
 }
 
@@ -211,7 +230,6 @@ function enterApp(payload) {
 
   renderClientSwitcher();
 
-  // Handle deep-link URL like #/c/{client_id}/d/{doc_id}?page=13
   const dl = parseHashDeepLink();
   if (dl && dl.clientId) {
     state.activeClientId = dl.clientId;
@@ -236,7 +254,7 @@ function renderClientSwitcher() {
     return;
   }
   sel.innerHTML = state.clients
-    .map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (${c.counts.ready}/${c.counts.total} ready)</option>`)
+    .map((c) => `<option value="${esc(c.id)}">${esc(c.name)}  (${c.counts.ready}/${c.counts.total} ready)</option>`)
     .join("");
   if (state.activeClientId) sel.value = state.activeClientId;
 }
@@ -248,7 +266,6 @@ function getActiveClient() {
 function onClientChange(clientId) {
   hideBanner();
   state.activeClientId = clientId || null;
-  // CRITICAL ISOLATION: Switching clients immediately discards the previous client's chat context & doc inspector.
   state.inspectorDoc = null;
   state.activeHighlight = null;
   state.sessions = [];
@@ -272,7 +289,12 @@ function onClientChange(clientId) {
 
 function updateTopClientBadges(c) {
   document.getElementById("top-index-badge").textContent = c ? `v${c.index_version}` : "v0";
-  document.getElementById("top-quota-badge").textContent = c ? `${c.counts.total} / ${c.max_documents} docs` : "0 / 50 docs";
+  const tot = c ? c.counts.total : 0;
+  const maxD = c ? c.max_documents : 50;
+  document.getElementById("top-quota-badge").textContent = `${tot} / ${maxD}`;
+  document.getElementById("top-quota-fill").style.width = `${Math.min(100, Math.round((tot / maxD) * 100))}%`;
+  const navCnt = document.getElementById("nav-docs-count");
+  if (navCnt) navCnt.textContent = String(tot);
 }
 
 function switchTab(tab) {
@@ -338,7 +360,7 @@ async function uploadFiles(fileList) {
   const qs = fault ? `?simulate_transient_failure=${encodeURIComponent(fault)}` : "";
 
   const fb = document.getElementById("upload-feedback");
-  fb.innerHTML = '<div class="alert alert-info">Uploading batch…</div>';
+  fb.innerHTML = '<div class="alert alert-info">Uploading batch and computing SHA-256 fingerprints…</div>';
   try {
     const res = await api(`/api/clients/${state.activeClientId}/documents${qs}`, { method: "POST", body: fd });
     const rows = res.results
@@ -348,10 +370,10 @@ async function uploadFiles(fileList) {
             ? '<span class="badge badge-amber">Deduplicated · Requeued from Failed</span>'
             : '<span class="badge badge-purple">Deduplicated (Exact Bytes Already Indexed)</span>'
           : '<span class="badge badge-blue">202 Accepted · Queued</span>';
-        return `<div class="small" style="margin-top:4px;"><strong>${esc(r.filename)}</strong> ${tag} <span class="mono muted">doc=${esc((r.document_id || "").slice(0, 8))}</span></div>`;
+        return `<div class="small" style="margin-top:5px;"><strong>${esc(r.filename)}</strong> ${tag} <span class="mono muted">doc=${esc((r.document_id || "").slice(0, 8))}</span></div>`;
       })
       .join("");
-    fb.innerHTML = `<div class="alert alert-ok">Accepted ${res.accepted} file(s). Previously indexed documents remain searchable while processing runs.${rows}</div>`;
+    fb.innerHTML = `<div class="alert alert-ok"><div><strong>Accepted ${res.accepted} file(s).</strong> Previously indexed documents remain searchable while background extraction runs.${rows}</div></div>`;
     document.getElementById("file-input").value = "";
     await refreshDocuments();
   } catch (e) {
@@ -365,7 +387,7 @@ function stopPolling() {
     state.pollTimer = null;
   }
   const ind = document.getElementById("poll-indicator");
-  if (ind) ind.textContent = "";
+  if (ind) ind.innerHTML = "";
 }
 
 async function refreshDocuments() {
@@ -386,12 +408,13 @@ async function refreshDocuments() {
       updateTopClientBadges(c);
       renderClientSwitcher();
     }
+    renderDocsKpis(c);
     renderDocsTable();
     renderChatScopeSelect();
 
     const activeJobs = state.docs.some((d) => d.status === "queued" || d.status === "processing");
     if (activeJobs && !state.pollTimer) {
-      document.getElementById("poll-indicator").textContent = "Live polling…";
+      document.getElementById("poll-indicator").innerHTML = '<span class="pulse-dot pulse-dot-amber"></span> Live queue polling…';
       state.pollTimer = setInterval(refreshDocuments, 2500);
     } else if (!activeJobs && state.pollTimer) {
       stopPolling();
@@ -401,52 +424,90 @@ async function refreshDocuments() {
   }
 }
 
+function renderDocsKpis(c) {
+  const box = document.getElementById("docs-kpi-strip");
+  if (!box) return;
+  const ready = state.docs.filter((d) => d.status === "ready").length;
+  const inflight = state.docs.filter((d) => d.status === "queued" || d.status === "processing").length;
+  const failed = state.docs.filter((d) => d.status === "failed").length;
+  const warnings = state.docs.reduce((sum, d) => sum + (d.warnings_count || 0), 0);
+  const v = c ? c.index_version : 0;
+
+  box.innerHTML = `
+    <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#10b981,#059669);">
+      <div class="kpi-label">Ready &amp; Searchable</div>
+      <div class="kpi-num">${ready}</div>
+      <div class="kpi-sub">Indexed in workspace</div>
+    </div>
+    <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#3b82f6,#6366f1);">
+      <div class="kpi-label">Background Queue</div>
+      <div class="kpi-num">${inflight} ${inflight ? '<span class="pulse-dot pulse-dot-amber" style="vertical-align:middle;"></span>' : ""}</div>
+      <div class="kpi-sub">${failed ? `${failed} failed (isolated)` : "Zero failed jobs"}</div>
+    </div>
+    <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#f59e0b,#ef4444);">
+      <div class="kpi-label">Audit Warnings &amp; Flags</div>
+      <div class="kpi-num">${warnings}</div>
+      <div class="kpi-sub">Discrepancies &amp; illegible marks</div>
+    </div>
+    <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#8b5cf6,#ec4899);">
+      <div class="kpi-label">Workspace Index Version</div>
+      <div class="kpi-num">v${v}</div>
+      <div class="kpi-sub">Atomic cache invalidation key</div>
+    </div>`;
+}
+
 function statusBadge(d) {
-  if (d.status === "ready") return '<span class="badge badge-green">Ready</span>';
+  if (d.status === "ready") return '<span class="badge badge-green">● Ready</span>';
   if (d.status === "queued") {
-    const retryNote = d.error_message ? ` · ${esc(d.error_message.slice(0, 48))}` : "";
-    return `<span class="badge badge-amber">Queued${retryNote}</span>`;
+    const retryNote = d.error_message ? ` · retrying` : "";
+    return `<span class="badge badge-amber"><span class="pulse-dot pulse-dot-amber"></span> Queued${retryNote}</span>`;
   }
   if (d.status === "processing") {
-    return `<span class="badge badge-blue">Processing · ${esc(d.stage || "running")}</span>`;
+    return `<span class="badge badge-blue"><span class="pulse-dot" style="background:#2563eb;"></span> Processing · ${esc(d.stage || "running")}</span>`;
   }
-  return `<span class="badge badge-red">Failed · ${esc(d.failed_stage || "unknown")}</span>`;
+  return `<span class="badge badge-red">✕ Failed · ${esc(d.failed_stage || "unknown")}</span>`;
 }
 
 function renderDocsTable() {
   const tbody = document.getElementById("docs-tbody");
   if (!state.docs.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">No documents uploaded in this client workspace yet.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:28px;">No documents uploaded in this client workspace yet. Drop a PDF or scan above to begin.</td></tr>';
     return;
   }
   const canDelete = state.user && state.user.role !== "client_user";
   tbody.innerHTML = state.docs
     .map((d) => {
-      const routes = ((d.processing_meta && d.processing_meta.routes_used) || []).join(", ") || "—";
+      const isPdf = d.content_type === "application/pdf";
+      const routes = ((d.processing_meta && d.processing_meta.routes_used) || []).join(" + ") || "—";
       const warnBadge =
         d.warnings_count > 0
-          ? `<span class="badge badge-amber">${d.warnings_count} warning${d.warnings_count > 1 ? "s" : ""}</span>`
+          ? `<span class="badge badge-amber">⚠ ${d.warnings_count} flag${d.warnings_count > 1 ? "s" : ""}</span>`
           : d.status === "ready"
-          ? '<span class="badge badge-green">Clean</span>'
+          ? '<span class="badge badge-green">✓ Clean</span>'
           : "";
       const errLine =
         d.status === "failed" && d.error_message
-          ? `<div class="small" style="color:var(--err);margin-top:3px;">${esc(d.error_code || "")}: ${esc(d.error_message)}</div>`
+          ? `<div class="small" style="color:var(--err);margin-top:4px;max-width:340px;">${esc(d.error_code || "")}: ${esc(d.error_message)}</div>`
           : "";
-      const jobAtt = d.job ? `<div class="small muted">Attempts: ${d.job.attempts}/${d.job.max_attempts}</div>` : "";
+      const jobAtt = d.job ? `<div class="small muted" style="margin-top:2px;">Attempts: ${d.job.attempts}/${d.job.max_attempts}</div>` : "";
       return `
       <tr>
         <td>
-          <strong>${esc(d.filename)}</strong>
-          <div class="mono muted">${esc(d.id.slice(0, 8))} · ${(d.byte_size / 1024).toFixed(1)} KB</div>
-          ${errLine}
+          <div class="file-cell">
+            <div class="file-icon ${isPdf ? "file-pdf" : "file-img"}">${isPdf ? "PDF" : "IMG"}</div>
+            <div>
+              <strong style="color:var(--text);">${esc(d.filename)}</strong>
+              <div class="mono muted">${esc(d.id.slice(0, 8))} · ${(d.byte_size / 1024).toFixed(1)} KB</div>
+              ${errLine}
+            </div>
+          </div>
         </td>
-        <td><span class="badge badge-slate">${esc(d.doc_type || "—")}</span></td>
-        <td>${d.page_count || "—"}</td>
+        <td><span class="badge badge-slate">${esc((d.doc_type || "pending").replace(/_/g, " "))}</span></td>
+        <td class="mono">${d.page_count || "—"}</td>
         <td>${statusBadge(d)}${jobAtt}</td>
-        <td><div class="small">${esc(routes)}</div>${warnBadge}</td>
-        <td>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <td><div class="small muted" style="margin-bottom:3px;">${esc(routes)}</div>${warnBadge}</td>
+        <td style="text-align:right;">
+          <div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
             ${d.status === "ready" ? `<button class="btn-sm btn-primary" onclick="openInspector('${esc(d.id)}', 1)">Inspect</button>` : ""}
             ${d.status === "ready" ? `<a class="btn btn-sm" href="/api/clients/${esc(state.activeClientId)}/documents/${esc(d.id)}/export?download=1" target="_blank">JSON</a>` : ""}
             ${d.status === "failed" || d.status === "ready" ? `<button class="btn-sm" onclick="retryDoc('${esc(d.id)}')">Retry</button>` : ""}
@@ -469,7 +530,7 @@ async function retryDoc(docId) {
 }
 
 async function deleteDoc(docId) {
-  if (!confirm("Delete this document and bump workspace index_version?")) return;
+  if (!confirm("Delete this document and atomically bump workspace index_version?")) return;
   try {
     await api(`/api/clients/${state.activeClientId}/documents/${docId}`, { method: "DELETE" });
     if (state.inspectorDoc && state.inspectorDoc.id === docId) {
@@ -490,20 +551,34 @@ async function openInspector(docId, pageNum = 1, highlight = null, explicitClien
   state.inspectorDoc = doc;
   state.inspectorPage = Math.max(1, Math.min(pageNum || 1, (doc.pages || []).length || 1));
   state.activeHighlight = highlight;
+  state.inspectorZoom = 100;
 
   document.getElementById("inspector-empty").classList.add("hidden");
   document.getElementById("inspector-content").classList.remove("hidden");
   document.getElementById("insp-filename").textContent = doc.filename;
   document.getElementById("insp-badges").innerHTML =
-    `<span class="badge badge-slate">${esc(doc.doc_type || "document")}</span> ` + statusBadge(doc);
+    `<span class="badge badge-slate">${esc((doc.doc_type || "document").replace(/_/g, " "))}</span> ` + statusBadge(doc);
   document.getElementById("insp-meta").textContent =
-    `doc_id=${doc.id} · sha256=${doc.sha256.slice(0, 12)} · ${doc.page_count || 0} pages`;
+    `doc_id=${doc.id} · sha256=${doc.sha256.slice(0, 14)} · ${doc.page_count || 0} page(s)`;
   document.getElementById("insp-export-link").href =
     `/api/clients/${cid}/documents/${doc.id}/export?download=1`;
 
+  applyInspectorZoom();
   renderInspectorPage();
   renderInspectorSub();
   switchTab("inspector");
+}
+
+function zoomInspector(delta) {
+  state.inspectorZoom = Math.max(60, Math.min(180, state.inspectorZoom + delta));
+  applyInspectorZoom();
+}
+
+function applyInspectorZoom() {
+  const stage = document.getElementById("page-stage");
+  const lbl = document.getElementById("insp-zoom-label");
+  if (stage) stage.style.width = `${state.inspectorZoom}%`;
+  if (lbl) lbl.textContent = `${state.inspectorZoom}%`;
 }
 
 function retryCurrentDoc() {
@@ -514,7 +589,7 @@ function copyCitationLink() {
   if (!state.inspectorDoc) return;
   const url = `${window.location.origin}/#/c/${state.inspectorDoc.client_id}/d/${state.inspectorDoc.id}?page=${state.inspectorPage}`;
   navigator.clipboard?.writeText(url).catch(() => {});
-  showBanner(`Copied verifiable deep link: ${url} (server enforces firm & client access!)`, "ok");
+  showBanner(`Copied verifiable deep link: ${url} — opening it from an unauthorized firm or unassigned accountant triggers HTTP 403.`, "ok");
 }
 
 function changeInspPage(delta) {
@@ -539,7 +614,7 @@ function renderInspectorPage() {
   const pg = doc.pages[state.inspectorPage - 1] || doc.pages[0];
   const rotTag = pg.rotation_applied ? ` · rotated ${pg.rotation_applied}° CW` : "";
   document.getElementById("insp-page-label").textContent =
-    `Page ${pg.page_number} of ${doc.pages.length} (${pg.route}${rotTag})`;
+    `Page ${pg.page_number} / ${doc.pages.length} · ${pg.route}${rotTag}`;
   document.getElementById("insp-page-img").src = pg.image_url;
   renderPageOverlay();
 }
@@ -561,7 +636,7 @@ function renderPageOverlay() {
     const [x0, y0, x1, y1] = b;
     const w = Math.max(2, x1 - x0);
     const h = Math.max(2, y1 - y0);
-    rects.push(`<rect class="bbox-rect ${cls}" x="${x0}" y="${y0}" width="${w}" height="${h}"><title>${esc(title || "")}</title></rect>`);
+    rects.push(`<rect class="bbox-rect ${cls}" x="${x0}" y="${y0}" width="${w}" height="${h}" rx="2"><title>${esc(title || "")}</title></rect>`);
   };
 
   if (showFields) {
@@ -609,25 +684,47 @@ function renderInspectorSub() {
 
   if (state.inspectorSub === "structured") {
     let html = "";
-    // Reconciliation banner
     if (ext.reconciliation) {
       const r = ext.reconciliation;
       if (r.reconciled === true) {
-        html += `<div class="alert alert-ok"><strong>Arithmetic Reconciled ✓</strong> — ${r.rows_counted} row(s) sum (${fmtNum(r.computed_row_sum)}) + taxes (${fmtNum(r.tax_total)}) + charges (${fmtNum(r.other_charges_total)}) = <strong>${fmtNum(r.printed_total)}</strong>.</div>`;
+        html += `<div class="recon-card recon-ok">
+          <div style="display:flex;justify-content:space-between;align-items:center;"><strong>✓ Arithmetic Reconciled</strong><span class="badge badge-green">Δ 0.00</span></div>
+          <div class="recon-math">
+            <span>Rows (${r.rows_counted}): <strong>${fmtNum(r.computed_row_sum)}</strong></span>
+            <span>Taxes: <strong>${fmtNum(r.tax_total)}</strong></span>
+            <span>Charges: <strong>${fmtNum(r.other_charges_total)}</strong></span>
+            <span>Printed Total: <strong>${fmtNum(r.printed_total)}</strong></span>
+          </div>
+        </div>`;
       } else if (r.reconciled === false) {
-        html += `<div class="alert alert-warn"><strong>Reconciliation Discrepancy Flagged!</strong> Computed ${fmtNum(r.computed_total)} vs Printed <strong>${fmtNum(r.printed_total)}</strong> (delta <strong>${r.delta >= 0 ? "+" : ""}${fmtNum(r.delta)}</strong>). Printed total preserved verbatim.</div>`;
+        html += `<div class="recon-card recon-warn">
+          <div style="display:flex;justify-content:space-between;align-items:center;"><strong>⚠ Reconciliation Discrepancy Flagged</strong><span class="badge badge-red">Δ ${r.delta >= 0 ? "+" : ""}${fmtNum(r.delta)}</span></div>
+          <div class="small" style="margin-top:4px;">Printed total was preserved verbatim and never silently altered.</div>
+          <div class="recon-math">
+            <span>Computed: <strong>${fmtNum(r.computed_total)}</strong></span>
+            <span>Printed: <strong>${fmtNum(r.printed_total)}</strong></span>
+            <span>Taxes: <strong>${fmtNum(r.tax_total)}</strong></span>
+            <span>Rows: <strong>${r.rows_counted}</strong></span>
+          </div>
+        </div>`;
       } else {
-        html += `<div class="alert alert-info"><strong>Final Total Absent</strong> — Printed total is <span class="null-val">null</span> (intermediate page subtotals are kept separate).</div>`;
+        html += `<div class="recon-card recon-info"><strong>Final Total Absent</strong> — Printed total is <span class="null-val">null</span> (intermediate page subtotals are preserved separately).</div>`;
       }
     }
 
     if (ext.register_summary) {
       const rs = ext.register_summary;
-      const vbadge = rs.row_count_verified ? '<span class="badge badge-green">Footer Count Verified ✓</span>' : "";
-      html += `<div class="alert alert-ok"><strong>Register Summary:</strong> Extracted <strong>${rs.extracted_rows}</strong> rows (footer expected: ${rs.expected_rows_from_footer ?? "—"}) ${vbadge}<div class="small" style="margin-top:4px;">Sections: ${esc(JSON.stringify(rs.section_counts))}</div></div>`;
+      const vbadge = rs.row_count_verified ? '<span class="badge badge-green">✓ Footer Count Verified</span>' : "";
+      html += `<div class="recon-card recon-ok">
+        <div style="display:flex;justify-content:space-between;align-items:center;"><strong>Register Integrity Check</strong>${vbadge}</div>
+        <div class="recon-math">
+          <span>Extracted: <strong>${rs.extracted_rows} rows</strong></span>
+          <span>Footer Expected: <strong>${rs.expected_rows_from_footer ?? "—"}</strong></span>
+          <span>Sections: <span class="mono">${esc(JSON.stringify(rs.section_counts))}</span></span>
+        </div>
+      </div>`;
     }
 
-    // Scalar invoice fields
     if (doc.doc_type === "invoice" || doc.doc_type === "credit_note") {
       const scalars = [
         ["Vendor / Supplier", ext.vendor],
@@ -643,44 +740,41 @@ function renderInspectorSub() {
       for (const [label, obj, isNum] of scalars) {
         const val = obj && obj.value !== undefined ? obj.value : null;
         const click = obj && obj.bbox ? `onclick='jumpToBbox(${obj.page_number || 1}, ${JSON.stringify(obj.bbox)}, ${JSON.stringify(label)})'` : "";
-        const pgTag = obj && obj.page_number ? `<span class="small muted">p.${obj.page_number}</span>` : "";
-        html += `<div class="kv-box" ${click}><div class="kv-label">${esc(label)} ${pgTag}</div><div class="kv-val">${isNum ? fmtNum(val) : val !== null ? esc(val) : '<span class="null-val">— (null)</span>'}</div></div>`;
+        const pgTag = obj && obj.page_number ? `<span>p.${obj.page_number}</span>` : "";
+        html += `<div class="kv-box" ${click}><div class="kv-label"><span>${esc(label)}</span>${pgTag}</div><div class="kv-val">${isNum ? fmtNum(val) : val !== null ? esc(val) : '<span class="null-val">— (null)</span>'}</div></div>`;
       }
       html += "</div>";
 
-      // Taxes / Charges / Page Subtotals
       const extras = [
-        ...(ext.tax_lines || []).map((x) => `Tax (${x.label}): ${fmtNum(x.amount)}`),
-        ...(ext.other_charges || []).map((x) => `Charge (${x.label}): ${fmtNum(x.amount)}`),
-        ...(ext.page_subtotals || []).map((x) => `Page ${x.page_number} subtotal (ignored as total): ${fmtNum(x.amount)}`),
+        ...(ext.tax_lines || []).map((x) => `<strong>${esc(x.label)}:</strong> ${fmtNum(x.amount)}`),
+        ...(ext.other_charges || []).map((x) => `<strong>${esc(x.label)}:</strong> ${fmtNum(x.amount)}`),
+        ...(ext.page_subtotals || []).map((x) => `<strong>Page ${x.page_number} subtotal (ignored as total):</strong> ${fmtNum(x.amount)}`),
       ];
       if (extras.length) {
-        html += `<div class="small" style="margin-bottom:10px;padding:8px;background:#f8fafc;border-radius:6px;border:1px solid var(--border);">${extras.join(" &nbsp;·&nbsp; ")}</div>`;
+        html += `<div class="small" style="margin-bottom:12px;padding:9px 11px;background:var(--surface-2);border-radius:8px;border:1px solid var(--border);">${extras.join(" &nbsp;·&nbsp; ")}</div>`;
       }
 
-      // Line items
       const items = ext.line_items || [];
-      html += `<h4 style="margin:8px 0;">Extracted Line Items (${items.length})</h4>`;
+      html += `<h4 style="margin:10px 0 8px;">Extracted Line Items (${items.length}) <span class="small muted" style="font-weight:400;">— click any row to highlight bbox</span></h4>`;
       if (items.length) {
         html += `<div class="tbl-wrap" style="max-height:360px;overflow:auto;"><table><thead><tr><th>#</th><th>p.</th><th>Description</th><th class="num">Qty</th><th class="num">Unit Price</th><th class="num">Amount</th></tr></thead><tbody>`;
         items.forEach((it, idx) => {
           const click = it.bbox ? `style="cursor:pointer" onclick='jumpToBbox(${it.page_number || 1}, ${JSON.stringify(it.bbox)}, ${JSON.stringify(it.description || "row")})'` : "";
-          html += `<tr ${click}><td>${idx + 1}</td><td>${it.page_number || 1}</td><td>${it.sku ? `<span class="mono muted">${esc(it.sku)}</span> ` : ""}${esc(it.description || "")}</td><td class="num">${it.quantity === null || it.quantity === undefined ? '<span class="null-val">null</span>' : esc(it.quantity) + (it.unit ? " " + esc(it.unit) : "")}</td><td class="num">${fmtNum(it.unit_price)}</td><td class="num">${fmtNum(it.amount)}</td></tr>`;
+          html += `<tr ${click}><td class="muted">${idx + 1}</td><td class="mono">${it.page_number || 1}</td><td>${it.sku ? `<span class="mono muted">${esc(it.sku)}</span> ` : ""}${esc(it.description || "")}</td><td class="num">${it.quantity === null || it.quantity === undefined ? '<span class="null-val">null</span>' : esc(it.quantity) + (it.unit ? " " + esc(it.unit) : "")}</td><td class="num">${fmtNum(it.unit_price)}</td><td class="num"><strong>${fmtNum(it.amount)}</strong></td></tr>`;
         });
         html += "</tbody></table></div>";
       }
     }
 
-    // Party graph rows
     if (doc.parties && doc.parties.length) {
-      html += `<h4 style="margin:12px 0 6px;">Extracted Entity Roles (Party Graph)</h4><div class="tbl-wrap"><table><thead><tr><th>Role</th><th>Legal Name</th><th>GSTIN (Block-Scoped)</th><th>p.</th></tr></thead><tbody>`;
+      html += `<h4 style="margin:14px 0 8px;">Entity Party Graph (Block-Scoped GSTIN Binding)</h4><div class="tbl-wrap"><table><thead><tr><th>Role</th><th>Legal Name</th><th>GSTIN</th><th>p.</th></tr></thead><tbody>`;
       for (const p of doc.parties) {
         const gBadge = p.gstin
           ? p.gstin_valid_format === false
             ? `<span class="mono">${esc(p.gstin)}</span> <span class="badge badge-amber">non-std</span>`
-            : `<span class="mono">${esc(p.gstin)}</span>`
+            : `<span class="mono">${esc(p.gstin)}</span> <span class="badge badge-green">valid fmt</span>`
           : '<span class="null-val">Not stated</span>';
-        html += `<tr><td><span class="badge badge-blue">${esc(p.role)}</span></td><td>${esc(p.legal_name || "—")}</td><td>${gBadge}</td><td>${p.page_number || 1}</td></tr>`;
+        html += `<tr><td><span class="badge badge-blue">${esc(p.role)}</span></td><td><strong>${esc(p.legal_name || "—")}</strong></td><td>${gBadge}</td><td class="mono">${p.page_number || 1}</td></tr>`;
       }
       html += "</tbody></table></div>";
     }
@@ -691,15 +785,18 @@ function renderInspectorSub() {
   if (state.inspectorSub === "tables") {
     const tbls = (pg && pg.tables) || [];
     if (!tbls.length) {
-      body.innerHTML = `<div class="muted">No tables detected on Page ${pg ? pg.page_number : 1}. Navigate pages to view tables on other pages.</div>`;
+      body.innerHTML = `<div class="muted">No tables detected on Page ${pg ? pg.page_number : 1}. Use ◀ / ▶ to inspect other pages.</div>`;
       return;
     }
     body.innerHTML = tbls
       .map(
         (t) => `
-      <div style="margin-bottom:14px;">
-        <div class="small" style="font-weight:600;margin-bottom:6px;">Table ${esc(t.id)} · ${(t.rows || []).length} rows <span class="badge badge-slate">${esc(t.source || "table")}</span></div>
-        <div class="tbl-wrap" style="max-height:420px;overflow:auto;">
+      <div style="margin-bottom:16px;">
+        <div class="small" style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:8px;">
+          <span>Table ${esc(t.id)} · ${(t.rows || []).length} rows</span>
+          <span class="badge badge-slate">${esc(t.source || "table")}</span>
+        </div>
+        <div class="tbl-wrap" style="max-height:430px;overflow:auto;">
           <table>
             <thead><tr>${(t.headers || []).map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead>
             <tbody>${(t.rows || [])
@@ -719,9 +816,9 @@ function renderInspectorSub() {
   if (state.inspectorSub === "text") {
     const hand = ((pg && pg.lines) || []).filter((l) => l.kind === "handwritten");
     const handHtml = hand.length
-      ? `<div class="alert alert-warn"><strong>Readable Handwritten Notes on Page ${pg.page_number}:</strong><ul style="margin:6px 0 0 18px;">${hand.map((h) => `<li>${esc(h.text)}</li>`).join("")}</ul></div>`
+      ? `<div class="recon-card recon-warn"><strong>✎ Readable Handwritten Notes (Page ${pg.page_number}):</strong><ul style="margin:6px 0 0 18px;">${hand.map((h) => `<li><strong>${esc(h.text)}</strong></li>`).join("")}</ul></div>`
       : "";
-    body.innerHTML = `${handHtml}<div class="pre-box">${esc((pg && pg.text) || "(Empty transcription)")}</div>`;
+    body.innerHTML = `${handHtml}<div class="pre-box pre-box-light">${esc((pg && pg.text) || "(Empty transcription)")}</div>`;
     return;
   }
 
@@ -731,17 +828,18 @@ function renderInspectorSub() {
       ? warns
           .map(
             (w) => `
-        <div class="alert alert-${w.severity === "info" ? "info" : "warn"}" style="cursor:pointer;" onclick='jumpToBbox(${w.page_number || 1}, ${JSON.stringify(w.bbox)}, ${JSON.stringify(w.type)})'>
-          <strong>${esc(w.type)}</strong> (p.${w.page_number || 1})<br/>${esc(w.message)}
+        <div class="recon-card ${w.severity === "info" ? "recon-info" : "recon-warn"}" style="cursor:pointer;" onclick='jumpToBbox(${w.page_number || 1}, ${JSON.stringify(w.bbox)}, ${JSON.stringify(w.type)})'>
+          <div style="display:flex;justify-content:space-between;"><strong>${esc(w.type)}</strong><span class="mono small">p.${w.page_number || 1} · click to focus</span></div>
+          <div class="small" style="margin-top:4px;">${esc(w.message)}</div>
         </div>`
           )
           .join("")
-      : '<div class="alert alert-ok">No warnings or flagged illegible regions on this document.</div>';
+      : '<div class="recon-card recon-ok">✓ No warnings or flagged illegible regions on this document.</div>';
 
     const hist = (doc.job && doc.job.history) || [];
     const hHtml = hist.length
-      ? `<h4 style="margin:12px 0 6px;">Job Transition Audit Trail</h4><div class="tbl-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Attempt</th><th>Stage</th><th>Detail</th></tr></thead><tbody>${hist
-          .map((h) => `<tr><td class="mono">${esc((h.at || "").slice(11, 19))}</td><td><strong>${esc(h.event)}</strong></td><td>${h.attempt}</td><td>${esc(h.stage)}</td><td class="small">${esc(h.detail || "")}</td></tr>`)
+      ? `<h4 style="margin:14px 0 8px;">Job State Transition Trail</h4><div class="tbl-wrap"><table><thead><tr><th>UTC</th><th>Event</th><th>Attempt</th><th>Stage</th><th>Detail</th></tr></thead><tbody>${hist
+          .map((h) => `<tr><td class="mono">${esc((h.at || "").slice(11, 19))}</td><td><strong>${esc(h.event)}</strong></td><td class="mono">${h.attempt}</td><td>${esc(h.stage)}</td><td class="small">${esc(h.detail || "")}</td></tr>`)
           .join("")}</tbody></table></div>`
       : "";
     body.innerHTML = wHtml + hHtml;
@@ -774,7 +872,10 @@ const SAMPLE_QUESTIONS = {
 function renderSampleQuestions(clientName) {
   const qs = SAMPLE_QUESTIONS[clientName] || [];
   document.getElementById("sample-questions").innerHTML = qs
-    .map((q) => `<button type="button" class="chip" onclick="useSampleQuestion(${JSON.stringify(q).replace(/'/g, "&apos;")})">${esc(q.length > 74 ? q.slice(0, 74) + "…" : q)}</button>`)
+    .map(
+      (q) =>
+        `<button type="button" class="chip" onclick="useSampleQuestion(${JSON.stringify(q).replace(/'/g, "&apos;")})">✦ ${esc(q.length > 96 ? q.slice(0, 96) + "…" : q)}</button>`
+    )
     .join("");
 }
 
@@ -796,8 +897,8 @@ function renderChatScopeSelect() {
 
   const cov = document.getElementById("chat-coverage-pill");
   cov.innerHTML = procCount
-    ? `<span class="badge badge-amber">${procCount} doc(s) still processing — excluded until Ready</span>`
-    : `<span class="badge badge-green">${ready.length} Ready doc(s) searchable</span>`;
+    ? `<span class="badge badge-amber"><span class="pulse-dot pulse-dot-amber"></span> ${procCount} processing — excluded until Ready</span>`
+    : `<span class="badge badge-green">● ${ready.length} Ready doc(s) indexed</span>`;
 }
 
 async function loadChatSessions() {
@@ -819,7 +920,7 @@ function renderSessionsList() {
   box.innerHTML = state.sessions
     .map(
       (s) =>
-        `<div class="session-item ${s.id === state.activeSessionId ? "active" : ""}" onclick="openChatSession('${esc(s.id)}')">${esc(s.title)}</div>`
+        `<div class="session-item ${s.id === state.activeSessionId ? "active" : ""}" onclick="openChatSession('${esc(s.id)}')" title="${esc(s.title)}">💬 ${esc(s.title)}</div>`
     )
     .join("");
 }
@@ -853,6 +954,7 @@ async function sendQuestion(ev) {
   btn.disabled = true;
   btn.textContent = "Searching…";
   inp.value = "";
+  state.isAsking = true;
 
   state.messages.push({ role: "user", content: q });
   renderChatFeed();
@@ -869,75 +971,82 @@ async function sendQuestion(ev) {
     });
     state.activeSessionId = res.session_id;
     state.messages.push({ role: "assistant", content: res.answer, payload: res });
-    renderChatFeed();
-    await loadChatSessions();
   } catch (e) {
     state.messages.push({ role: "assistant", content: `Error: ${e.message}`, payload: null });
-    renderChatFeed();
   } finally {
+    state.isAsking = false;
     btn.disabled = false;
-    btn.textContent = "Ask Evidence";
+    btn.textContent = "Ask Evidence →";
+    renderChatFeed();
+    await loadChatSessions();
   }
 }
 
 function renderChatFeed() {
   const feed = document.getElementById("chat-feed");
-  if (!state.messages.length) {
-    feed.innerHTML =
-      '<div class="muted small">Ask a plain-language question about the Ready documents in this workspace. Answers are grounded strictly in verified citations.</div>';
+  if (!state.messages.length && !state.isAsking) {
+    feed.innerHTML = `
+      <div style="margin:auto;text-align:center;max-width:480px;padding:30px 10px;">
+        <div style="font-size:15.5px;font-weight:700;color:var(--text);margin-bottom:6px;">Ask Grounded Questions Across Ready Documents</div>
+        <div class="muted small">Every factual claim is checked server-side against retrieved source passages. Click any sample question above or type your own below.</div>
+      </div>`;
     return;
   }
-  feed.innerHTML = state.messages
-    .map((m) => {
-      if (m.role === "user") {
-        return `<div class="msg msg-user"><div class="msg-text">${esc(m.content)}</div></div>`;
-      }
-      const p = m.payload || {};
-      const stBadge =
-        p.status === "not_found"
-          ? '<span class="badge badge-slate">Not Found</span>'
-          : p.status === "conflict"
-          ? '<span class="badge badge-amber">Conflict / Override Highlighted</span>'
-          : '<span class="badge badge-green">Evidence-Backed</span>';
+  const items = state.messages.map((m) => {
+    if (m.role === "user") {
+      return `<div class="msg msg-user"><div class="msg-text">${esc(m.content)}</div></div>`;
+    }
+    const p = m.payload || {};
+    const cls = p.status === "not_found" ? "msg-notfound" : p.status === "conflict" ? "msg-conflict" : "";
+    const stBadge =
+      p.status === "not_found"
+        ? '<span class="badge badge-slate">Honest Refusal · Not Found</span>'
+        : p.status === "conflict"
+        ? '<span class="badge badge-amber">⚠ Conflict / Override Highlighted</span>'
+        : '<span class="badge badge-green">✓ Verified Evidence</span>';
 
-      const cov = p.coverage || {};
-      const covWarn =
-        (cov.excluded_queued_docs || 0) + (cov.excluded_processing_docs || 0) > 0
-          ? `<div class="small" style="color:var(--warn);margin-top:6px;">Note: ${(cov.excluded_queued_docs || 0) + (cov.excluded_processing_docs || 0)} document(s) still processing were excluded until Ready.</div>`
-          : "";
-
-      const cits = p.citations || [];
-      const citHtml = cits.length
-        ? `<div class="cit-list">${cits
-            .map(
-              (c, idx) =>
-                `<button type="button" class="cit-chip" onclick='openCitation(${JSON.stringify(c.document_id)}, ${c.page_number}, ${JSON.stringify(c.bbox)}, ${JSON.stringify(c.section_title || c.filename)})'>[${idx + 1}] ${esc(c.filename)} · p.${c.page_number}${c.section_title ? " · " + esc(c.section_title.slice(0, 34)) : ""}</button>`
-            )
-            .join("")}</div>` +
-          cits
-            .slice(0, 4)
-            .map(
-              (c, idx) =>
-                `<div class="cit-detail"><strong>[${idx + 1}] ${esc(c.filename)} (p.${c.page_number})</strong> — <em>“${esc(c.quote)}”</em>${c.parent_context && c.parent_context !== c.quote ? `<details style="margin-top:4px;"><summary class="muted">Parent section context</summary><div class="small" style="margin-top:4px;white-space:pre-wrap;">${esc(c.parent_context)}</div></details>` : ""}</div>`
-            )
-            .join("")
+    const cov = p.coverage || {};
+    const covWarn =
+      (cov.excluded_queued_docs || 0) + (cov.excluded_processing_docs || 0) > 0
+        ? `<div class="small" style="color:var(--warn);margin-top:8px;">Note: ${(cov.excluded_queued_docs || 0) + (cov.excluded_processing_docs || 0)} document(s) still processing were excluded until Ready.</div>`
         : "";
 
-      const cache = p.cache || {};
-      const tel = p.telemetry || {};
-      const cacheBadgeClass = cache.status === "HIT" ? "badge-green" : cache.status === "BYPASS" ? "badge-purple" : "badge-slate";
-      const metaHtml = cache.status
-        ? `<div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;" class="small muted">
-            <span class="badge ${cacheBadgeClass}">Cache: ${esc(cache.status)}</span>
-            <span class="mono">v${cache.index_version ?? 0} · key=${esc(cache.key_prefix || "")} · retrieval=${cache.retrieval_ms ?? 0}ms · total=${tel.total_ms ?? 0}ms</span>
-            ${tel.prompt_tokens ? `<span class="mono">· ${tel.passages_sent || 0} passages · ${tel.prompt_tokens} prompt tokens</span>` : ""}
-            ${tel.degraded_mode ? `<span class="badge badge-amber">${esc(tel.degraded_mode)}</span>` : ""}
-          </div>`
-        : "";
+    const cits = p.citations || [];
+    const citHtml = cits.length
+      ? `<div class="cit-list">${cits
+          .map(
+            (c, idx) =>
+              `<button type="button" class="cit-chip" onclick='openCitation(${JSON.stringify(c.document_id)}, ${c.page_number}, ${JSON.stringify(c.bbox)}, ${JSON.stringify(c.section_title || c.filename)})'>📄 [${idx + 1}] ${esc(c.filename)} · p.${c.page_number}${c.section_title ? " · " + esc(c.section_title.slice(0, 30)) : ""}</button>`
+          )
+          .join("")}</div>` +
+        cits
+          .slice(0, 4)
+          .map(
+            (c, idx) =>
+              `<div class="cit-detail"><strong>[${idx + 1}] ${esc(c.filename)} (p.${c.page_number})</strong> — <em>“${esc(c.quote)}”</em>${c.parent_context && c.parent_context !== c.quote ? `<details style="margin-top:5px;"><summary class="muted" style="cursor:pointer;">Show parent section context</summary><div class="small" style="margin-top:5px;white-space:pre-wrap;color:var(--text-2);">${esc(c.parent_context)}</div></details>` : ""}</div>`
+          )
+          .join("")
+      : "";
 
-      return `<div class="msg msg-asst"><div style="margin-bottom:6px;">${stBadge}</div><div class="msg-text">${esc(m.content)}</div>${covWarn}${citHtml}${metaHtml}</div>`;
-    })
-    .join("");
+    const cache = p.cache || {};
+    const tel = p.telemetry || {};
+    const cacheBadgeClass = cache.status === "HIT" ? "badge-green" : cache.status === "BYPASS" ? "badge-purple" : "badge-slate";
+    const metaHtml = cache.status
+      ? `<div class="telemetry-bar">
+          <span class="badge ${cacheBadgeClass}">Cache: ${esc(cache.status)}</span>
+          <span class="mono">v${cache.index_version ?? 0} · key=${esc(cache.key_prefix || "")} · retrieval=${cache.retrieval_ms ?? 0}ms · total=${tel.total_ms ?? 0}ms</span>
+          ${tel.prompt_tokens ? `<span class="mono">· ${tel.passages_sent || 0} passages · ${tel.prompt_tokens} prompt tokens</span>` : ""}
+          ${tel.degraded_mode ? `<span class="badge badge-amber">${esc(tel.degraded_mode)}</span>` : ""}
+        </div>`
+      : "";
+
+    return `<div class="msg msg-asst ${cls}"><div style="margin-bottom:7px;">${stBadge}</div><div class="msg-text">${esc(m.content)}</div>${covWarn}${citHtml}${metaHtml}</div>`;
+  });
+
+  if (state.isAsking) {
+    items.push(`<div class="msg msg-asst" style="width:auto;"><div class="typing-dots"><span></span><span></span><span></span></div><div class="small muted">Retrieving ranked clauses, verifying quotes…</div></div>`);
+  }
+  feed.innerHTML = items.join("");
   feed.scrollTop = feed.scrollHeight;
 }
 
@@ -959,7 +1068,7 @@ async function loadFirmAdmin() {
     document.getElementById("admin-clients-list").innerHTML = state.clients
       .map(
         (c) =>
-          `<div class="demo-card"><div><strong>${esc(c.name)}</strong><div class="small muted mono">${esc(c.id)} · v${c.index_version} · ${c.counts.ready}/${c.counts.total} ready</div></div><button class="btn-sm" onclick="onClientChange('${esc(c.id)}');switchTab('docs');">Open</button></div>`
+          `<div class="demo-card"><div><strong>${esc(c.name)}</strong><div class="small muted mono">${esc(c.id.slice(0, 13))}… · v${c.index_version} · ${c.counts.ready}/${c.counts.total} ready</div></div><button class="btn-sm btn-primary" onclick="onClientChange('${esc(c.id)}');switchTab('docs');">Open →</button></div>`
       )
       .join("");
 
@@ -971,11 +1080,11 @@ async function loadFirmAdmin() {
       .map((u) => {
         const isAdm = u.role === "owner" || u.role === "admin";
         const boxes = isAdm
-          ? '<span class="muted small">All firm workspaces (automatic)</span>'
+          ? '<span class="badge badge-slate">All firm workspaces (automatic)</span>'
           : state.clients
               .map(
                 (c) =>
-                  `<label class="small" style="margin-right:10px;"><input type="checkbox" ${u.client_ids.includes(c.id) ? "checked" : ""} onchange="toggleMemberClient('${esc(u.id)}', '${esc(c.id)}', this.checked, ${JSON.stringify(u.client_ids)})" /> ${esc(c.name)}</label>`
+                  `<label class="small" style="margin-right:12px;cursor:pointer;"><input type="checkbox" ${u.client_ids.includes(c.id) ? "checked" : ""} onchange="toggleMemberClient('${esc(u.id)}', '${esc(c.id)}', this.checked, ${JSON.stringify(u.client_ids)})" /> ${esc(c.name)}</label>`
               )
               .join("");
         return `<tr><td><strong>${esc(u.full_name)}</strong></td><td class="mono">${esc(u.email)}</td><td><span class="badge badge-blue">${esc(u.role)}</span></td><td>${boxes}</td></tr>`;
@@ -1044,20 +1153,41 @@ async function loadOps() {
     const br = o.llm.breaker || {};
     const brBadge =
       br.state === "closed"
-        ? '<span class="badge badge-green">CLOSED (Healthy)</span>'
+        ? '<span class="badge badge-green"><span class="pulse-dot"></span> CLOSED (Healthy)</span>'
         : br.state === "half_open"
         ? '<span class="badge badge-amber">HALF-OPEN</span>'
         : '<span class="badge badge-red">OPEN (Cooling Down)</span>';
+    const hitPct = Math.round((o.cache.hit_rate || 0) * 100);
     box.innerHTML = `
       <div class="kpi-grid">
-        <div class="kpi"><div class="small muted">Queued / Running</div><div class="kpi-num">${o.queue.queued} / ${o.queue.running}</div><div class="small muted">Cap: ${o.queue.per_firm_concurrency_cap}/firm · ${o.queue.global_worker_slots} global</div></div>
-        <div class="kpi"><div class="small muted">Oldest Queued Age</div><div class="kpi-num">${o.queue.oldest_queued_age_s}s</div><div class="small muted">Alert SLO: &gt; 300s</div></div>
-        <div class="kpi"><div class="small muted">Query Latency (24h)</div><div class="kpi-num">${o.queries_24h.p50_ms} / ${o.queries_24h.p95_ms} ms</div><div class="small muted">p50 / p95 (${o.queries_24h.count} queries)</div></div>
-        <div class="kpi"><div class="small muted">Retrieval Cache Hit Rate</div><div class="kpi-num">${Math.round((o.cache.hit_rate || 0) * 100)}%</div><div class="small muted">${o.cache.entries}/${o.cache.max_entries} entries · TTL ${o.cache.ttl_s}s</div></div>
-        <div class="kpi"><div class="small muted">Gemini Circuit Breaker</div><div style="margin-top:8px;">${brBadge}</div><div class="small muted" style="margin-top:6px;">Calls: ${br.total_calls || 0} · Errors: ${br.total_errors || 0}</div></div>
+        <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#3b82f6,#6366f1);">
+          <div class="kpi-label">Queued / Running</div>
+          <div class="kpi-num">${o.queue.queued} / ${o.queue.running}</div>
+          <div class="kpi-sub">Cap: ${o.queue.per_firm_concurrency_cap}/firm · ${o.queue.global_worker_slots} global slots</div>
+        </div>
+        <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#10b981,#14b8a6);">
+          <div class="kpi-label">Oldest Queued Age</div>
+          <div class="kpi-num">${o.queue.oldest_queued_age_s}s</div>
+          <div class="kpi-sub">Alert SLO threshold: &gt; 300s</div>
+        </div>
+        <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#8b5cf6,#6366f1);">
+          <div class="kpi-label">Query Latency (24h)</div>
+          <div class="kpi-num">${o.queries_24h.p50_ms} / ${o.queries_24h.p95_ms} <span class="small muted">ms</span></div>
+          <div class="kpi-sub">p50 / p95 across ${o.queries_24h.count} queries</div>
+        </div>
+        <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#0ea5e9,#2563eb);">
+          <div class="kpi-label">Retrieval Cache Hit Rate</div>
+          <div class="kpi-num">${hitPct}%</div>
+          <div class="kpi-sub">${o.cache.entries}/${o.cache.max_entries} entries · TTL ${o.cache.ttl_s}s</div>
+        </div>
+        <div class="kpi" style="--kpi-accent:linear-gradient(90deg,#f59e0b,#10b981);">
+          <div class="kpi-label">Gemini Circuit Breaker</div>
+          <div style="margin-top:8px;">${brBadge}</div>
+          <div class="kpi-sub" style="margin-top:6px;">Calls: ${br.total_calls || 0} · Errors: ${br.total_errors || 0}</div>
+        </div>
       </div>
       <div class="card">
-        <h4 style="margin-top:0;">Runtime Configuration &amp; Failure Breakdown</h4>
+        <h4 style="margin-top:0;">Runtime Telemetry Payload (<span class="mono">GET /api/ops</span>)</h4>
         <div class="pre-box">${esc(JSON.stringify(o, null, 2))}</div>
       </div>`;
   } catch (e) {
