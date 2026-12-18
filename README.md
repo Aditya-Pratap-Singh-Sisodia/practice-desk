@@ -6,7 +6,7 @@ Self-serve multi-tenant SaaS for accounting practices to organize client workspa
 
 ## Live Demo & Reviewer Quick-Start
 
-- **Live Demo URL:** *(deploy via Render Blueprint `render.yaml` + Neon PostgreSQL — see Deployment below; replace with your live `.onrender.com` URL before submitting)*
+- **Live Demo URL:** https://practice-desk-trnd.onrender.com *(free-tier Render cold start may take ~30–50s on first visit; all seeded demo accounts below work directly on the login screen)*
 - **Step-by-step walkthrough of all 5 assignment demos:** [DEMO.md](./DEMO.md)
 - **Automated Evaluation Report (18 repeatable checks):** [eval/EVALUATION_REPORT.md](./eval/EVALUATION_REPORT.md)
 - **Design Documentation:**

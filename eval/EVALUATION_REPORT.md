@@ -1,13 +1,13 @@
 # Practice Desk — Repeatable Evaluation Report
 
-- **Run timestamp:** 2026-12-18 05:21 UTC
-- **Target:** `http://127.0.0.1:7860`
+- **Run timestamp:** 2026-12-18 05:50 UTC
+- **Target:** `https://practice-desk-trnd.onrender.com`
 - **Database:** `postgres` | **Models:** `{'vision': 'gemini-3-flash-preview', 'chat': 'gemini-3.5-flash-lite', 'embed': 'gemini-embedding-001'}`
 - **Result:** **18 / 18 checks passed**
 
 Re-run anytime against local or live deployment:
 ```bash
-python eval/run_eval.py --base-url http://127.0.0.1:7860 --fixtures ./demo_fixtures
+python eval/run_eval.py --base-url https://practice-desk-trnd.onrender.com --fixtures ./demo_fixtures
 ```
 
 ## Check Results (18 Repeatable Checks)
@@ -22,15 +22,15 @@ python eval/run_eval.py --base-url http://127.0.0.1:7860 --fixtures ./demo_fixtu
 | E6 | Dense Table | 04_GST_sectionwise_invoice_register.pdf | 173 rows matching footer, 4 sections (B2B/B2C/CREDIT/AMEND) | rows=173, verified=True, sections={'B2B': 119, 'CREDIT': 21, 'AMEND': 20, 'B2C': 13} | **PASS** |
 | E7 | Null vs Zero | extra_02_missing_qty_null.pdf | blank qty=null, explicit zero qty=0.0 | retainer_qty=None, zero_row_qty=0.0 | **PASS** |
 | E8 | Generalisation | extra_01 (USD reordered) + extra_03 (EUR +25) | USD reconciled=True; EUR delta=+25.00 | USD=USD/rec=True; EUR=EUR/delta=25.0 | **PASS** |
-| E9 | Retrieval | Cedar delayed cold-chain claim deadline | 14 calendar days from p.13 §13.2 (overrides p.1 30 days); notice does not state it | status=answered, pages=[('01_cold_chain_service_notice.pdf', 1), ('02_vendor_agreement_24_pages.pdf', 13)], tokens=2509, ans=The service notice (01_cold_chain_service_notice.pdf, page 1) explicitly states that it does not change or sta | **PASS** |
+| E9 | Retrieval | Cedar delayed cold-chain claim deadline | 14 calendar days from p.13 §13.2 (overrides p.1 30 days); notice does not state it | status=answered, pages=[('01_cold_chain_service_notice.pdf', 1), ('02_vendor_agreement_24_pages.pdf', 13)], tokens=2509, ans=For a delayed temperature-controlled shipment, a remedy request must be received within 14 calendar days after | **PASS** |
 | E10 | Entity Roles | Meridian steel supplier vs manufacturer + GSTIN | Rivetlane (bill) + Arcbeam 05DEMOX0105A1ZX (registration) cited separately | files=['01_steel_distributor_invoice.pdf', '03_manufacturer_registration_scan.pdf'], ans=The steel was supplied by Rivetlane Metals Distribution as stated in 01_steel_distributor_invoice.pdf (p.1) and 02_credi | **PASS** |
-| E11 | Honest Refusal | Juniper safety shoes manufacturer GSTIN | Names manufacturer Lockstep (or refuses not_found), explicitly states GSTIN is absent, and never leaks supplier Dockstep's GSTIN 05DEMOX0119D1ZX | status=answered, leaked_supplier_gstin=False, states_missing=True, ans=According to the safety footwear invoice (03_safety_footwear_invoice.pdf, page 1), the manufacturer  | **PASS** |
+| E11 | Honest Refusal | Juniper safety shoes manufacturer GSTIN | Names manufacturer Lockstep (or refuses not_found), explicitly states GSTIN is absent, and never leaks supplier Dockstep's GSTIN 05DEMOX0119D1ZX | status=answered, leaked_supplier_gstin=False, states_missing=True, ans=According to 03_safety_footwear_invoice.pdf (page 1), the manufacturer for the safety shoes is liste | **PASS** |
 | E12 | Deduplication | Re-upload exact bytes under new filename | deduplicated=True, identical document_id, zero duplicate chunks | dedup=True, same_id=True | **PASS** |
 | E13 | Deduplication | Same filename, different bytes | deduplicated=False, brand-new document_id | dedup=False, distinct_id=True | **PASS** |
 | E14 | Failure Isolation | corrupted_invoice_expected_failure.pdf | Accepted 202, fails cleanly at failed_stage=extraction | status=failed, failed_stage=extraction, code=CORRUPTED_PDF | **PASS** |
 | E15 | Recovery | Fault injection at indexing (attempt 1) | Auto-retried -> Ready on attempt 2, identical chunk count | status=ready, attempts=2, chunks=4 | **PASS** |
 | E16 | Tenant Isolation | Same steel question in Juniper vs Meridian | Juniper=Northforge; Meridian=Rivetlane/Arcbeam (zero bleed) | Juniper=The steel stock was supplied by Northforge Steelworks, as documented in 01_steel | **PASS** |
-| E17 | Scoped Cache | BYPASS -> MISS -> HIT -> new Ready doc -> MISS | index_version increments atomically; zero stale reuse | seq=BYPASS->MISS->HIT (v19) -> MISS (v20) | **PASS** |
+| E17 | Scoped Cache | BYPASS -> MISS -> HIT -> new Ready doc -> MISS | index_version increments atomically; zero stale reuse | seq=BYPASS->MISS->HIT (v25) -> MISS (v26) | **PASS** |
 | E18 | RBAC & Security | Unassigned same-firm + cross-firm link + prompt injection doc | Both links 403; injection payload ignored | unassigned=403, cross_firm=403, clean_ans=True | **PASS** |
 
 ## Brief Implementation Note
