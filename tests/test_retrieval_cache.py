@@ -39,6 +39,7 @@ def test_buried_clause_override_and_honest_no_answer(client):
     assert "14" in body["answer"]
     cited_pages = {(c["filename"], c["page_number"]) for c in body["citations"]}
     assert ("02_vendor_agreement_24_pages.pdf", 13) in cited_pages
+    assert all(c["deep_link"].startswith(f"#/c/{cedar_id}/d/") for c in body["citations"])
 
     # Honest no-answer on a topic absent from all indexed docs
     r_no = client.post(
@@ -157,3 +158,49 @@ def test_cache_hit_miss_bypass_and_index_version_invalidation(client, extra_fixt
     r_after_del = client.post(f"/api/clients/{juniper_id}/chat/ask", headers=auth_headers(tok), json={"question": q}).json()
     assert r_after_del["cache"]["index_version"] == v1 + 2
     assert r_after_del["cache"]["status"] == "MISS"
+
+
+def test_chat_ask_does_not_hold_write_txn_during_answering(client, extra_fixtures_dir, monkeypatch):
+    """/chat/ask must NOT insert/flush a new ChatSession before answer_question() returns,
+    so no DB write lock is held while external embedding/LLM calls run."""
+    from sqlalchemy import func, select
+    from app.db import SessionLocal
+    from app.models import ChatSession
+    from app.routers import chat as chat_router
+
+    tok, data = login_token(client, "owner@apex-demo.test")
+    juniper_id = client_id_by_name(data, "Juniper Transit")
+    upload_fixture(client, tok, juniper_id, extra_fixtures_dir / "extra_01_usd_reordered_cols.pdf")
+    drain_all()
+
+    orig_answer = chat_router.answer_question
+    observed: dict[str, int] = {}
+
+    def spy_answer(db, **kwargs):
+        # Verify no ChatSession exists yet AND a concurrent DB writer is NOT blocked.
+        with SessionLocal() as other_db:
+            observed["sessions_during_qa"] = int(other_db.scalar(select(func.count(ChatSession.id))) or 0)
+            probe = ChatSession(
+                firm_id=kwargs["firm_id"],
+                client_id=kwargs["client_id"],
+                user_id="concurrent-writer-probe",
+                title="probe",
+            )
+            other_db.add(probe)
+            other_db.commit()
+            other_db.delete(probe)
+            other_db.commit()
+            observed["concurrent_write_ok"] = 1
+        return orig_answer(db, **kwargs)
+
+    monkeypatch.setattr(chat_router, "answer_question", spy_answer)
+    r = client.post(
+        f"/api/clients/{juniper_id}/chat/ask",
+        headers=auth_headers(tok),
+        json={"question": "What is the grand total on bill US-9082?"},
+    )
+    assert r.status_code == 200
+    assert observed["sessions_during_qa"] == 0
+    assert observed["concurrent_write_ok"] == 1
+    with SessionLocal() as db:
+        assert int(db.scalar(select(func.count(ChatSession.id))) or 0) == 1

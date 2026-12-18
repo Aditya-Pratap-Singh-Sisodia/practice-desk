@@ -6,7 +6,7 @@ Self-serve multi-tenant SaaS for accounting practices to organize client workspa
 
 ## Live Demo & Reviewer Quick-Start
 
-- **Live Demo URL:** *(deploy via Hugging Face Spaces Docker SDK or Render using `Dockerfile` + Neon PostgreSQL — see Deployment below)*
+- **Live Demo URL:** *(deploy via Render Blueprint `render.yaml` + Neon PostgreSQL — see Deployment below; replace with your live `.onrender.com` URL before submitting)*
 - **Step-by-step walkthrough of all 5 assignment demos:** [DEMO.md](./DEMO.md)
 - **Automated Evaluation Report (18 repeatable checks):** [eval/EVALUATION_REPORT.md](./eval/EVALUATION_REPORT.md)
 - **Design Documentation:**
@@ -39,7 +39,7 @@ Self-serve signup (`POST /api/auth/signup`) always creates a **brand-new isolate
    - **Reconciliation Auditor (`reconciler.py`):** Deterministically audits per-row math, multi-page row sums vs net taxable, and `rows + taxes + other_charges` vs `printed_total` without ever mutating printed totals or coercing `null` to `0`.
 3. **Durable Background Worker Process (`app/worker/`):**
    - Runs as a **separate OS process** (`python -m app.worker`), keeping API & chat responsive during heavy uploads.
-   - Fair per-firm job claiming (`FOR UPDATE SKIP LOCKED` on PostgreSQL, capped at `MAX_ACTIVE_JOBS_PER_FIRM=2`), renewable leases + periodic stale-lease recovery, bounded retries (`max_attempts=3`, backoff `2s → 6s`), exact-bytes SHA-256 deduplication (`UNIQUE(firm_id, client_id, sha256)`), and atomic readiness commits.
+   - Fair per-firm job claiming (`pg_advisory_xact_lock` per firm + `FOR UPDATE SKIP LOCKED` on PostgreSQL, capped at `MAX_ACTIVE_JOBS_PER_FIRM=2`), renewable leases + commit-time lease fencing + periodic stale-lease recovery, bounded retries (`max_attempts=3`, breaker-aware backoff + final-attempt Vision OCR fallback), atomic batch validation, exact-bytes SHA-256 deduplication (`UNIQUE(firm_id, client_id, sha256)`), and atomic readiness commits.
 4. **Small-to-Big Hybrid Retrieval, Party Graph & Scoped Cache (`app/retrieval/`):**
    - Clause/sub-section chunking with parent-section context, boilerplate down-weighting, and cross-reference expansion (`Section 13.2` pulls overridden `Section 1`).
    - Hybrid RRF (`k=60`) combining DB FTS (`tsvector` GIN on Postgres / FTS5 on SQLite) + BM25 + `gemini-embedding-001` cosine similarity, paired with a block-scoped Party Graph (`document_parties`) that never leaks a supplier's GSTIN onto a manufacturer.
@@ -102,7 +102,7 @@ python scripts/seed_demo.py --base-url http://127.0.0.1:7860 --fixtures ./path/t
 ```bash
 pytest -v
 ```
-Tests run against SQLite by default and against PostgreSQL when `TEST_DATABASE_URL` is set (both run automatically in `.github/workflows/ci.yml`). Includes an automated route-coverage test verifying every tenant endpoint returns `403` to cross-firm and unassigned callers, plus 4 self-generated unfamiliar-layout PDFs (`scripts/generate_extra_fixtures.py`).
+Tests run against SQLite by default and against PostgreSQL when `TEST_DATABASE_URL` is set (both run automatically in `.github/workflows/ci.yml`). Includes `28` offline tests (0 skips with synthetic `demo_fixtures/` included in the repo): automated route-coverage verifying every tenant endpoint returns `403` to cross-firm and unassigned callers, stored-XSS handler encoding checks, atomic batch validation, safe `409` retry gating, lease fencing, circuit-breaker backoff & OCR degradation, plus 4 self-generated unfamiliar-layout PDFs (`scripts/generate_extra_fixtures.py`).
 
 ### Live 18-Check Evaluation Suite
 ```bash
@@ -112,15 +112,15 @@ Writes observed pass/fail evidence to `eval/EVALUATION_REPORT.md`.
 
 ---
 
-## Deployment (Docker / Hugging Face Spaces / Render)
+## Deployment (Render Free Docker / Self-Hosted Docker / HF Spaces Pro)
 
 The `Dockerfile` bundles Python 3.12, `tesseract-ocr` (+ `osd`), and `start.sh` (running both `uvicorn` and `python -m app.worker`).
 
-1. **Hugging Face Spaces (Docker SDK — Free 16 GB RAM, 2 vCPU):**
-   - Create a Docker Space and set Secrets: `DATABASE_URL` (Neon/Supabase Postgres), `GEMINI_API_KEY`, `JWT_SECRET`, and `COOKIE_SECURE=true`.
-   - Expose port `7860` (`app_port: 7860` in Space metadata).
-2. **Render (Backup):**
-   - Connect the repository using `render.yaml` and fill in `DATABASE_URL` and `GEMINI_API_KEY`.
+1. **Render (Free Docker Tier via `render.yaml` Blueprint — Recommended):**
+   - In Render Dashboard → **New + → Blueprint**, connect this public GitHub repository (`render.yaml` is auto-detected).
+   - Provide `DATABASE_URL` (Neon/Supabase Postgres) and `GEMINI_API_KEY`; `JWT_SECRET` is auto-generated and `COOKIE_SECURE=true` is pre-configured.
+2. **Hugging Face Spaces (Docker SDK — requires HF Pro for Docker/Gradio runtime):**
+   - Create a Docker Space, set Secrets `DATABASE_URL`, `GEMINI_API_KEY`, `JWT_SECRET`, and `COOKIE_SECURE=true`, and expose `app_port: 7860`.
 
 ---
 

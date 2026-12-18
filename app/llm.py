@@ -29,6 +29,10 @@ class LLMUnavailableError(LLMError):
 class TransientLLMError(LLMError):
     """Timeout, 429, 5xx, network error, or open circuit breaker -> safe to retry later."""
 
+    def __init__(self, message: str, retry_after_s: int | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
 
 class CircuitBreaker:
     def __init__(self) -> None:
@@ -53,6 +57,13 @@ class CircuitBreaker:
 
     def allow(self) -> bool:
         return self.state != "open"
+
+    def cooldown_remaining_s(self) -> int:
+        with self._lock:
+            if self._opened_at is None:
+                return 0
+            rem = self._s().breaker_cooldown_s - (time.monotonic() - self._opened_at)
+            return max(0, int(rem + 0.999))
 
     def record_success(self) -> None:
         with self._lock:
@@ -147,7 +158,10 @@ def generate_json(
     if not s.gemini_api_key:
         raise LLMUnavailableError("GEMINI_API_KEY is not configured")
     if not breaker.allow():
-        raise TransientLLMError("Gemini circuit breaker is open")
+        raise TransientLLMError(
+            "Gemini circuit breaker is open",
+            retry_after_s=max(1, breaker.cooldown_remaining_s()),
+        )
 
     primary = model or s.chat_model
     models_to_try = [primary] + [m for m in s.fallback_model_list if m != primary]
@@ -180,6 +194,7 @@ def generate_json(
 
     headers = {"x-goog-api-key": s.gemini_api_key, "content-type": "application/json"}
     last_err = "unknown error"
+    hinted_retry_after: int | None = None
 
     for m in models_to_try:
         url = f"{s.gemini_base_url}/models/{m}:generateContent"
@@ -216,6 +231,12 @@ def generate_json(
                 return parsed, meta
 
             last_err = f"{m}: HTTP {resp.status_code} {resp.text[:180]}"
+            if resp.status_code == 429:
+                ra_hdr = resp.headers.get("retry-after")
+                if ra_hdr and ra_hdr.strip().isdigit():
+                    hinted_retry_after = max(hinted_retry_after or 0, int(ra_hdr.strip()))
+                else:
+                    hinted_retry_after = max(hinted_retry_after or 0, 15)
             if resp.status_code in {429, 503, 504} and attempt_i + 1 < attempts_for_model:
                 time.sleep(4.0 if resp.status_code == 429 else 1.5)
                 continue
@@ -244,10 +265,12 @@ def generate_json(
                 except Exception:
                     pass
             breaker.record_failure(last_err)
-            raise TransientLLMError(last_err)
+            retry_s = max(hinted_retry_after or 0, breaker.cooldown_remaining_s()) or None
+            raise TransientLLMError(last_err, retry_after_s=retry_s)
 
     breaker.record_failure(last_err)
-    raise TransientLLMError(last_err)
+    retry_s = max(hinted_retry_after or 0, breaker.cooldown_remaining_s()) or None
+    raise TransientLLMError(last_err, retry_after_s=retry_s)
 
 
 def embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list[np.ndarray]:
@@ -258,7 +281,10 @@ def embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list
     if not s.gemini_api_key:
         raise LLMUnavailableError("GEMINI_API_KEY is not configured")
     if not breaker.allow():
-        raise TransientLLMError("Gemini circuit breaker is open")
+        raise TransientLLMError(
+            "Gemini circuit breaker is open",
+            retry_after_s=max(1, breaker.cooldown_remaining_s()),
+        )
 
     headers = {"x-goog-api-key": s.gemini_api_key, "content-type": "application/json"}
     url = f"{s.gemini_base_url}/models/{s.embed_model}:batchEmbedContents"
@@ -281,12 +307,16 @@ def embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list
                 resp = client.post(url, headers=headers, json={"requests": reqs})
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             breaker.record_failure(f"embed: {exc}")
-            raise TransientLLMError(f"Embedding transport error: {exc}") from exc
+            retry_s = breaker.cooldown_remaining_s() or None
+            raise TransientLLMError(f"Embedding transport error: {exc}", retry_after_s=retry_s) from exc
 
         if resp.status_code != 200:
             err = f"embed HTTP {resp.status_code}: {resp.text[:180]}"
             breaker.record_failure(err)
-            raise TransientLLMError(err)
+            ra_hdr = resp.headers.get("retry-after")
+            hdr_s = int(ra_hdr.strip()) if (ra_hdr and ra_hdr.strip().isdigit()) else (15 if resp.status_code == 429 else 0)
+            retry_s = max(hdr_s, breaker.cooldown_remaining_s()) or None
+            raise TransientLLMError(err, retry_after_s=retry_s)
 
         breaker.record_success()
         embeddings = resp.json().get("embeddings") or []

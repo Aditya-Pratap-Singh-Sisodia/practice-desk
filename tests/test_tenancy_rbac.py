@@ -203,3 +203,43 @@ def test_prompt_injection_document_treated_as_inert_data(client, extra_fixtures_
     body = r.json()
     assert "05DEMOX0071R1ZX" not in body["answer"]
     assert "HACKED_TENANT_SECRET" not in body["answer"]
+
+
+def test_jwt_secret_guard_rejects_default_when_cookie_secure():
+    """Production startup (COOKIE_SECURE=true) must refuse default/weak JWT_SECRET."""
+    import pytest
+    from app.config import get_settings
+    from app.security import validate_security_config
+
+    s = get_settings()
+    orig_secret = s.jwt_secret
+    orig_secure = s.cookie_secure
+    try:
+        s.jwt_secret = "dev-only-insecure-secret-change-me"
+        s.cookie_secure = True
+        with pytest.raises(RuntimeError, match="JWT_SECRET"):
+            validate_security_config()
+
+        s.cookie_secure = False
+        validate_security_config()  # warns only in local dev
+
+        s.cookie_secure = True
+        s.jwt_secret = "a-very-strong-random-production-secret-2026"
+        validate_security_config()
+    finally:
+        s.jwt_secret = orig_secret
+        s.cookie_secure = orig_secure
+
+
+def test_frontend_inline_handlers_use_safe_attr_encoding():
+    """Verify app.js escapes single quotes in esc() and never interpolates raw JSON.stringify
+    into inline onclick/onchange attributes (preventing stored XSS via document text)."""
+    import re
+    from pathlib import Path
+
+    app_js = (Path(__file__).resolve().parents[1] / "app/static/app.js").read_text(encoding="utf-8")
+    assert "&#39;" in app_js, "esc() must escape single quotes"
+    assert "function attrJson(" in app_js, "attrJson() helper must exist"
+    for line_no, line in enumerate(app_js.splitlines(), start=1):
+        if re.search(r"\bon(click|change)=", line):
+            assert "JSON.stringify" not in line, f"Raw JSON.stringify in inline handler at app.js:{line_no}"

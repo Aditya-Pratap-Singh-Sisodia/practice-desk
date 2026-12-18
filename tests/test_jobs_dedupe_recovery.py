@@ -229,3 +229,223 @@ def test_per_firm_fairness_prevents_starvation(client, extra_fixtures_dir):
         firms = [db.get(ProcessingJob, j).firm_id for j in (j1, j2, j3)]
     assert summit_data["firm"]["id"] in firms[:2], "Firm B should never wait behind Firm A's backlog!"
     assert firms.count(apex_data["firm"]["id"]) <= get_settings().max_active_jobs_per_firm
+
+
+def test_retry_blocks_ready_and_active_docs_but_allows_failed(client, extra_fixtures_dir):
+    """Retrying a Ready or in-flight document must return 409 Conflict (keeping Ready docs searchable
+    and preventing duplicate concurrent jobs), while retrying a Failed document returns 202."""
+    tok, data = login_token(client, "owner@apex-demo.test")
+    juniper_id = client_id_by_name(data, "Juniper Transit")
+    f = extra_fixtures_dir / "extra_01_usd_reordered_cols.pdf"
+
+    doc_id = upload_fixture(client, tok, juniper_id, f).json()["results"][0]["document_id"]
+
+    # 1. Active queued job -> 409 Conflict (no duplicate concurrent job created)
+    r_queued = client.post(f"/api/clients/{juniper_id}/documents/{doc_id}/retry", headers=auth_headers(tok))
+    assert r_queued.status_code == 409
+
+    # 2. Drain to Ready -> 409 Conflict, document stays Ready & searchable
+    drain_all()
+    r_ready = client.post(f"/api/clients/{juniper_id}/documents/{doc_id}/retry", headers=auth_headers(tok))
+    assert r_ready.status_code == 409
+    d = client.get(f"/api/clients/{juniper_id}/documents/{doc_id}", headers=auth_headers(tok)).json()
+    assert d["status"] == "ready"
+
+    # 3. Failed document -> 202 Accepted and re-queued cleanly
+    bad_up = client.post(
+        f"/api/clients/{juniper_id}/documents",
+        headers=auth_headers(tok),
+        files=[("files", ("broken.pdf", b"%PDF-1.7\n%%CORRUPT_BODY", "application/pdf"))],
+    )
+    assert bad_up.status_code == 202
+    bad_id = bad_up.json()["results"][0]["document_id"]
+    drain_all()
+    assert client.get(f"/api/clients/{juniper_id}/documents/{bad_id}", headers=auth_headers(tok)).json()["status"] == "failed"
+
+    r_failed = client.post(f"/api/clients/{juniper_id}/documents/{bad_id}/retry", headers=auth_headers(tok))
+    assert r_failed.status_code == 202
+    assert r_failed.json()["status"] == "queued"
+
+
+def test_batch_upload_validation_is_atomic(client, extra_fixtures_dir):
+    """If any file in a batch is unsupported or oversized, NO earlier files in that batch are committed."""
+    tok, data = login_token(client, "owner@apex-demo.test")
+    juniper_id = client_id_by_name(data, "Juniper Transit")
+    good_f = extra_fixtures_dir / "extra_01_usd_reordered_cols.pdf"
+
+    # Mixed batch: valid PDF followed by unsupported TXT -> 415 and 0 docs created
+    r_bad_batch = client.post(
+        f"/api/clients/{juniper_id}/documents",
+        headers=auth_headers(tok),
+        files=[
+            ("files", (good_f.name, good_f.read_bytes(), "application/pdf")),
+            ("files", ("invalid.txt", b"not a pdf", "text/plain")),
+        ],
+    )
+    assert r_bad_batch.status_code == 415
+    docs_after = client.get(f"/api/clients/{juniper_id}/documents", headers=auth_headers(tok)).json()["documents"]
+    assert len(docs_after) == 0
+
+    # Oversized payload rejected cleanly with 413 via bounded streaming read -> 0 docs created
+    s = get_settings()
+    orig_max = s.max_file_bytes
+    try:
+        s.max_file_bytes = 512
+        r_big = client.post(
+            f"/api/clients/{juniper_id}/documents",
+            headers=auth_headers(tok),
+            files=[("files", (good_f.name, good_f.read_bytes(), "application/pdf"))],
+        )
+        assert r_big.status_code == 413
+    finally:
+        s.max_file_bytes = orig_max
+    docs_after_big = client.get(f"/api/clients/{juniper_id}/documents", headers=auth_headers(tok)).json()["documents"]
+    assert len(docs_after_big) == 0
+
+
+def test_lease_fencing_blocks_stale_worker_commits(client, extra_fixtures_dir, monkeypatch):
+    """If a slow worker loses its lease before committing extraction/indexing, its writes and
+    failure handlers are fenced off so the new lease owner's state is never corrupted."""
+    from app.extraction import router as ext_router
+    from app.models import DocumentPage
+    from app.worker.pipeline import process_job
+    from app.worker.queue import fail_permanent, schedule_retry
+
+    tok, data = login_token(client, "owner@apex-demo.test")
+    juniper_id = client_id_by_name(data, "Juniper Transit")
+    f = extra_fixtures_dir / "extra_01_usd_reordered_cols.pdf"
+    doc_id = upload_fixture(client, tok, juniper_id, f).json()["results"][0]["document_id"]
+
+    jid = claim_next_job("worker-stale")
+    assert jid is not None
+
+    orig_extract = ext_router.extract_document
+
+    def steal_lease_during_extract(**kwargs):
+        res = orig_extract(**kwargs)
+        # Simulate lease expiry + reclaim by worker-new while worker-stale was still extracting
+        with SessionLocal() as db:
+            j = db.get(ProcessingJob, jid)
+            j.lease_owner = "worker-new"
+            j.lease_until = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=120)
+            db.commit()
+        return res
+
+    monkeypatch.setattr(ext_router, "extract_document", steal_lease_during_extract)
+    process_job(jid, "worker-stale")
+
+    # Stale worker MUST NOT have written pages, chunks, or flipped status
+    with SessionLocal() as db:
+        j = db.get(ProcessingJob, jid)
+        d = db.get(Document, doc_id)
+        pg_cnt = db.scalar(select(func.count(DocumentPage.id)).where(DocumentPage.document_id == doc_id))
+        ch_cnt = db.scalar(select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == doc_id))
+        assert j.status == "running"
+        assert j.lease_owner == "worker-new"
+        assert d.status == "processing"
+        assert pg_cnt == 0
+        assert ch_cnt == 0
+
+    # Stale worker also cannot mark the reclaimed job failed or requeued
+    assert schedule_retry(jid, "extraction", "STALE", "stale err", worker_id="worker-stale") is False
+    fail_permanent(jid, "extraction", "STALE", "stale err", worker_id="worker-stale")
+    with SessionLocal() as db:
+        j = db.get(ProcessingJob, jid)
+        assert j.status == "running"
+        assert j.lease_owner == "worker-new"
+
+
+def test_deleted_document_mid_job_exits_cleanly(client, extra_fixtures_dir, monkeypatch):
+    """Deleting a document while a worker is extracting it must abort cleanly without retrying."""
+    from app.extraction import router as ext_router
+    from app.worker.pipeline import process_job
+
+    tok, data = login_token(client, "owner@apex-demo.test")
+    juniper_id = client_id_by_name(data, "Juniper Transit")
+    f = extra_fixtures_dir / "extra_01_usd_reordered_cols.pdf"
+    doc_id = upload_fixture(client, tok, juniper_id, f).json()["results"][0]["document_id"]
+
+    jid = claim_next_job("worker-1")
+    assert jid is not None
+    orig_extract = ext_router.extract_document
+
+    def delete_during_extract(**kwargs):
+        res = orig_extract(**kwargs)
+        r_del = client.delete(f"/api/clients/{juniper_id}/documents/{doc_id}", headers=auth_headers(tok))
+        assert r_del.status_code == 200
+        return res
+
+    monkeypatch.setattr(ext_router, "extract_document", delete_during_extract)
+    process_job(jid, "worker-1")  # Must not raise
+
+    with SessionLocal() as db:
+        assert db.get(Document, doc_id) is None
+        assert db.get(ProcessingJob, jid) is None
+
+
+def test_breaker_open_delays_retry_and_final_attempt_degrades_vision_to_ocr_fallback(client):
+    """During a Gemini circuit-breaker outage:
+    1. Early attempts schedule next_run_at past the breaker cooldown (not burning retries in 2s/6s).
+    2. Final attempt degrades Vision OCR cleanly to ocr_fallback with a degraded_ocr_fallback warning."""
+    import io
+    from PIL import Image
+    from app.llm import breaker
+    from app.worker.__main__ import run_once
+
+    tok, data = login_token(client, "owner@apex-demo.test")
+    juniper_id = client_id_by_name(data, "Juniper Transit")
+
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 60), color=(255, 255, 255)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    up = client.post(
+        f"/api/clients/{juniper_id}/documents",
+        headers=auth_headers(tok),
+        files=[("files", ("scan_outage.png", png_bytes, "image/png"))],
+    )
+    assert up.status_code == 202
+    doc_id = up.json()["results"][0]["document_id"]
+    job_id = up.json()["results"][0]["job_id"]
+
+    s = get_settings()
+    orig_key = s.gemini_api_key
+    orig_cool = s.breaker_cooldown_s
+    try:
+        s.gemini_api_key = "test-key-for-breaker-simulation"
+        s.breaker_cooldown_s = 60
+        breaker.reset()
+        for _ in range(s.breaker_failure_threshold):
+            breaker.record_failure("simulated 503 outage")
+        assert breaker.state == "open"
+
+        # Attempt 1: hits open breaker -> requeued with delay >= cooldown (~60s), NOT 2s!
+        assert run_once("w1") is True
+        with SessionLocal() as db:
+            j = db.get(ProcessingJob, job_id)
+            assert j.status == "queued"
+            assert j.attempts == 1
+            delta_s = (j.next_run_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds()
+            assert delta_s >= 45, f"Expected retry delay >= 45s while breaker is open, got {delta_s:.1f}s"
+            j.next_run_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+            db.commit()
+
+        # Attempt 2: still open -> requeued again
+        assert run_once("w2") is True
+        with SessionLocal() as db:
+            j = db.get(ProcessingJob, job_id)
+            assert j.status == "queued"
+            assert j.attempts == 2
+            j.next_run_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+            db.commit()
+
+        # Attempt 3 (final attempt): degrades Vision OCR to ocr_fallback + warning -> Ready!
+        assert run_once("w3") is True
+        detail = client.get(f"/api/clients/{juniper_id}/documents/{doc_id}", headers=auth_headers(tok)).json()
+        assert detail["status"] == "ready"
+        assert detail["pages"][0]["route"] == "ocr_fallback"
+        assert any(w["type"] == "degraded_ocr_fallback" for w in detail["warnings"])
+    finally:
+        s.gemini_api_key = orig_key
+        s.breaker_cooldown_s = orig_cool
+        breaker.reset()

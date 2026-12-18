@@ -761,9 +761,10 @@ def build_structured_extraction(
     # Propagate any illegible/flagged vision regions into document-level warnings for immediate review.
     for pg in pages:
         for fr in pg.get("flagged_regions") or []:
+            w_type = "degraded_ocr_fallback" if fr.get("degraded_ocr") else "illegible_or_flagged_region"
             warnings.append(
                 {
-                    "type": "illegible_or_flagged_region",
+                    "type": w_type,
                     "severity": "warning",
                     "document_id": document_id,
                     "page_number": pg["page_number"],

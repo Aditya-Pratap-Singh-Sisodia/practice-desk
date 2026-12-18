@@ -30,12 +30,12 @@ Base URL: `http://127.0.0.1:7860` (or deployed HTTPS URL). All authenticated end
 
 | Method | Path | Status | Description |
 |---|---|---|---|
-| `POST` | `/api/clients/{client_id}/documents` | `202` | Multipart batch upload (`files[]`). Validates magic bytes (PDF/PNG/JPEG), 25 MB size limit, 50-doc workspace limit, SHA-256 exact-bytes dedupe. Optional query `?simulate_transient_failure=extraction\|indexing` for recovery testing. |
+| `POST` | `/api/clients/{client_id}/documents` | `202` | Multipart batch upload (`files[]`). Atomically validates every file via bounded streaming reads (magic bytes PDF/PNG/JPEG, 25 MB limit, 50-doc workspace quota) before writing anything to the DB (rejects invalid batches cleanly with `400`/`413`/`415` and zero partial commits), then applies SHA-256 exact-bytes dedupe. Optional query `?simulate_transient_failure=extraction\|indexing` for recovery testing. |
 | `GET` | `/api/clients/{client_id}/documents` | `200` | Lists workspace documents with live status (`queued`/`processing`/`ready`/`failed`), `stage`, `failed_stage`, `error_code`, `warnings_count`, and job attempt history. |
 | `GET` | `/api/clients/{client_id}/documents/{doc_id}` | `200` | Full inspectable extraction: structured invoice/register fields, reconciliation audit, parties, warnings, and per-page transcription/lines/tables/flagged regions. |
 | `GET` | `/api/clients/{client_id}/documents/{doc_id}/export` | `200` | Full JSON extraction contract (`?download=1` adds `Content-Disposition: attachment`). |
 | `GET` | `/api/clients/{client_id}/documents/{doc_id}/pages/{page_number}/image` | `200` | Server-side RBAC-checked PNG render matching stored normalized bbox coordinates (after rotation correction). |
-| `POST` | `/api/clients/{client_id}/documents/{doc_id}/retry` | `202` | Enqueues safe idempotent retry (`?stage=extraction\|indexing`). |
+| `POST` | `/api/clients/{client_id}/documents/{doc_id}/retry` | `202` / `409` | Enqueues safe idempotent retry for `failed` documents (`?stage=extraction\|indexing`). Returns `409 Conflict` if the document is already `ready` (preserving searchability & cache consistency) or has an active `queued`/`running` job. |
 | `DELETE` | `/api/clients/{client_id}/documents/{doc_id}` | `200` | Deletes document & atomically increments `index_version` (denied `403` to `client_user`). |
 
 ## 4. Scoped Evidence Chat (All enforce `require_client_access`)

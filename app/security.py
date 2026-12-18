@@ -2,6 +2,7 @@
 and lightweight in-process sliding-window rate limiting."""
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
 import time
@@ -17,6 +18,34 @@ from .config import get_settings
 SESSION_COOKIE = "pd_session"
 CSRF_COOKIE = "pd_csrf"
 CSRF_HEADER = "x-csrf-token"
+
+_INSECURE_JWT_SECRETS = {
+    "",
+    "dev-only-insecure-secret-change-me",
+    "replace-with-a-long-random-secret",
+    "change-me",
+    "changeme",
+    "secret",
+}
+_sec_log = logging.getLogger("practice_desk.security")
+
+
+def validate_security_config() -> None:
+    """Refuse startup in production (COOKIE_SECURE=true) if JWT_SECRET is insecure/default.
+    In local dev/tests (COOKIE_SECURE=false), emit a clear warning instead."""
+    s = get_settings()
+    secret = (s.jwt_secret or "").strip()
+    is_weak = secret.lower() in _INSECURE_JWT_SECRETS or len(secret) < 16
+    if not is_weak:
+        return
+    if s.cookie_secure:
+        raise RuntimeError(
+            "Refusing to start with an insecure or default JWT_SECRET while COOKIE_SECURE=true. "
+            "Set a strong random JWT_SECRET (>= 16 characters) in the environment."
+        )
+    _sec_log.warning(
+        "insecure_jwt_secret_detected cookie_secure=false — set a strong random JWT_SECRET before deploying"
+    )
 
 
 def hash_password(plain: str) -> str:

@@ -46,7 +46,7 @@ All seeded accounts share the demo password: **`PracticeDesk#2026`** (also click
 5. Ask the same chat question twice → observe **`Cache: MISS (vN)`** followed by **`Cache: HIT (vN · retrieval 0ms)`**, then upload/finish a new document → `index_version` increments to `v(N+1)` and the same question automatically recomputes (**`Cache: MISS (vN+1)`**).
 
 ## Demo 4 — Repeatable Automated Evaluation & Test Suite
-- Run the offline deterministic test suite (`20` tests across tenancy route matrix, dedupe, lease recovery, extraction, reconciler, cache):
+- Run the offline deterministic test suite (`28` tests across tenancy route matrix, XSS/JWT security guards, atomic batch upload, safe retry gating, dedupe, lease fencing & recovery, circuit-breaker OCR fallback, extraction, reconciler, cache):
   ```bash
   pytest -v
   ```

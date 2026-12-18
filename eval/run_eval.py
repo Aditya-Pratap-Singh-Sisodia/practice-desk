@@ -232,10 +232,23 @@ class EvalRunner:
         )
         self.record("E10", "Entity Roles", "Meridian steel supplier vs manufacturer + GSTIN", "Rivetlane (bill) + Arcbeam 05DEMOX0105A1ZX (registration) cited separately", f"files={c10_files}, ans={q10['answer'][:120]}", ok10)
 
-        # ---- E11: Honest no-answer (missing manufacturer GSTIN for safety shoes) ----
+        # ---- E11: Honest no-answer / entity separation (missing manufacturer GSTIN for safety shoes) ----
         q11 = self.ask(apex, juniper_id, "What is the manufacturer GSTIN for the safety shoes?")
-        ok11 = "05DEMOX0119D1ZX" not in q11["answer"] and (q11["status"] == "not_found" or "not" in q11["answer"].lower())
-        self.record("E11", "Honest Refusal", "Juniper safety shoes manufacturer GSTIN", "Refuse honestly; must NOT attribute supplier Dockstep's GSTIN 05DEMOX0119D1ZX", f"status={q11['status']}, leaked_supplier_gstin={'05DEMOX0119D1ZX' in q11['answer']}, ans={q11['answer'][:100]}", ok11)
+        ans11_low = q11["answer"].lower()
+        states_missing = q11["status"] == "not_found" or any(
+            phrase in ans11_low
+            for phrase in ("not found", "not stated", "not listed", "not provided", "not specified", "does not", "no gstin", "absent")
+        )
+        names_mfr_or_refuses = ("lockstep" in ans11_low) or (q11["status"] == "not_found")
+        ok11 = ("05DEMOX0119D1ZX" not in q11["answer"]) and states_missing and names_mfr_or_refuses
+        self.record(
+            "E11",
+            "Honest Refusal",
+            "Juniper safety shoes manufacturer GSTIN",
+            "Names manufacturer Lockstep (or refuses not_found), explicitly states GSTIN is absent, and never leaks supplier Dockstep's GSTIN 05DEMOX0119D1ZX",
+            f"status={q11['status']}, leaked_supplier_gstin={'05DEMOX0119D1ZX' in q11['answer']}, states_missing={states_missing}, ans={q11['answer'][:100]}",
+            ok11,
+        )
 
         # ---- E12 & E13: Deduplication ----
         ack12a, _ = self.upload_and_wait(summit, scratch_id, self.extra_dir / "extra_01_usd_reordered_cols.pdf", filename="copy_name.pdf")
@@ -331,7 +344,7 @@ def write_markdown_report(result: dict, base_url: str, out_path: Path) -> None:
             "",
             "1. **Tiered Extraction & Reconciliation:** Digital PDF pages use PyMuPDF word coordinates + 1D vertical-gutter projection for borderless/horizontal-ruled dense tables (merging continuation pages like the 173-row GST register and 30-row steel invoice) so bounding boxes are exact and deterministic. Scanned/image/mixed pages route page-by-page to Vision OCR (with EXIF + Tesseract OSD / Gemini orientation detection, `[ymin, xmin, ymax, xmax] -> [x0, y0, x1, y1]` conversion, handwritten note separation, and explicit illegible-region flagging). Arithmetic reconciliation runs deterministically in Python, keeping `null` distinct from `0` and preserving printed totals verbatim while flagging discrepancies (`+10.00` on `QP-2026-031`, `+75.00` on `CT-205`, `+25.00` on synthetic EUR layout).",
             "2. **Search, Entity Separation & Caching:** Long documents are chunked at numbered sub-clauses with parent-section context, repeated boilerplate down-weighting, and cross-reference expansion (`Section 13.2` pulls overridden `Section 1`). Hybrid retrieval fuses BM25 + DB FTS (`tsvector` GIN on PostgreSQL / FTS5 on SQLite) + cosine similarity over `gemini-embedding-001` via RRF (`k=60`), paired with a block-scoped Party Graph (`document_parties`) that never propagates GSTINs across roles. Every LLM claim undergoes server-side quote verification against retrieved chunks. The search path reuses retrieved context via a scoped LRU+TTL cache keyed by `(firm_id, client_id, scope_doc_id, workspace_index_version, embed_model, chat_model, prompt_version, top_k, norm_query)`; `workspace_index_version` increments atomically in the same transaction that commits `status='ready'` (or deletes a document), structurally preventing stale evidence.",
-            "3. **Background Processing & Failure Recovery:** Valid uploads return HTTP `202 Accepted` immediately with exact-bytes SHA-256 deduplication enforced by a DB unique constraint. A separate OS worker process claims jobs fairly per firm (`FOR UPDATE SKIP LOCKED` on PostgreSQL, capped at `MAX_ACTIVE_JOBS_PER_FIRM=2`) with renewable leases and startup/periodic stale-lease recovery. Each stage deletes prior partial writes before committing, making retries after transient errors or worker crashes 100% idempotent with bounded attempts.",
+            "3. **Background Processing & Failure Recovery:** Batch uploads validate every file atomically via bounded streaming reads before writing, then return HTTP `202 Accepted` immediately with exact-bytes SHA-256 deduplication enforced by a DB unique constraint. A separate OS worker process claims jobs fairly per firm (`pg_advisory_xact_lock` per firm + `FOR UPDATE SKIP LOCKED` on PostgreSQL, capped at `MAX_ACTIVE_JOBS_PER_FIRM=2`) with renewable leases, commit-time lease fencing, and startup/periodic stale-lease recovery. Transient LLM/circuit-breaker failures schedule backoff beyond the breaker cooldown, final-attempt Vision OCR degrades cleanly to local Tesseract fallback (`degraded_ocr_fallback` warning), and retries are restricted to `failed` documents (`409` on `ready`/active jobs) so indexed documents remain searchable.",
             "",
             "## Limitation to Address Next",
             "",

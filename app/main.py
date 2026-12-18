@@ -21,6 +21,7 @@ from .routers import auth as auth_router
 from .routers import chat as chat_router
 from .routers import documents as docs_router
 from .routers import firm as firm_router
+from .security import validate_security_config
 from .seed import ensure_demo_tenants
 from .worker.__main__ import run_worker_loop
 
@@ -36,6 +37,7 @@ STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     s = get_settings()
+    validate_security_config()
     init_db()
     if s.seed_demo_tenants:
         db = SessionLocal()

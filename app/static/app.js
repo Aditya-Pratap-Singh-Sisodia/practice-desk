@@ -32,7 +32,14 @@ function esc(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function attrJson(v) {
+  return esc(JSON.stringify(v === undefined ? null : v))
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 function fmtNum(v) {
@@ -126,7 +133,7 @@ async function showAuthView() {
             <div class="mono muted" style="margin-top:2px;">${esc(a.email)}</div>
             <div>${a.assigned_clients.map((w) => `<span class="ws-chip">${esc(w)}</span>`).join("")}</div>
           </div>
-          <button class="btn-sm btn-primary" onclick="demoLogin('${esc(a.email)}','${esc(d.demo_password)}')">Enter →</button>
+          <button class="btn-sm btn-primary" onclick="demoLogin(${attrJson(a.email)}, ${attrJson(d.demo_password)})">Enter →</button>
         </div>`
         )
         .join("")}`
@@ -508,10 +515,10 @@ function renderDocsTable() {
         <td><div class="small muted" style="margin-bottom:3px;">${esc(routes)}</div>${warnBadge}</td>
         <td style="text-align:right;">
           <div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
-            ${d.status === "ready" ? `<button class="btn-sm btn-primary" onclick="openInspector('${esc(d.id)}', 1)">Inspect</button>` : ""}
+            ${d.status === "ready" ? `<button class="btn-sm btn-primary" onclick="openInspector(${attrJson(d.id)}, 1)">Inspect</button>` : ""}
             ${d.status === "ready" ? `<a class="btn btn-sm" href="/api/clients/${esc(state.activeClientId)}/documents/${esc(d.id)}/export?download=1" target="_blank">JSON</a>` : ""}
-            ${d.status === "failed" || d.status === "ready" ? `<button class="btn-sm" onclick="retryDoc('${esc(d.id)}')">Retry</button>` : ""}
-            ${canDelete ? `<button class="btn-sm btn-danger" onclick="deleteDoc('${esc(d.id)}')">Delete</button>` : ""}
+            ${d.status === "failed" ? `<button class="btn-sm" onclick="retryDoc(${attrJson(d.id)})">Retry</button>` : ""}
+            ${canDelete ? `<button class="btn-sm btn-danger" onclick="deleteDoc(${attrJson(d.id)})">Delete</button>` : ""}
           </div>
         </td>
       </tr>`;
@@ -562,6 +569,8 @@ async function openInspector(docId, pageNum = 1, highlight = null, explicitClien
     `doc_id=${doc.id} · sha256=${doc.sha256.slice(0, 14)} · ${doc.page_count || 0} page(s)`;
   document.getElementById("insp-export-link").href =
     `/api/clients/${cid}/documents/${doc.id}/export?download=1`;
+  const retryBtn = document.getElementById("insp-retry-btn");
+  if (retryBtn) retryBtn.classList.toggle("hidden", doc.status !== "failed");
 
   applyInspectorZoom();
   renderInspectorPage();
@@ -633,7 +642,8 @@ function renderPageOverlay() {
 
   const pushBox = (b, cls, title) => {
     if (!Array.isArray(b) || b.length !== 4) return;
-    const [x0, y0, x1, y1] = b;
+    const [x0, y0, x1, y1] = b.map(Number);
+    if ([x0, y0, x1, y1].some(Number.isNaN)) return;
     const w = Math.max(2, x1 - x0);
     const h = Math.max(2, y1 - y0);
     rects.push(`<rect class="bbox-rect ${cls}" x="${x0}" y="${y0}" width="${w}" height="${h}" rx="2"><title>${esc(title || "")}</title></rect>`);
@@ -739,7 +749,7 @@ function renderInspectorSub() {
       html += '<div class="kv-grid">';
       for (const [label, obj, isNum] of scalars) {
         const val = obj && obj.value !== undefined ? obj.value : null;
-        const click = obj && obj.bbox ? `onclick='jumpToBbox(${obj.page_number || 1}, ${JSON.stringify(obj.bbox)}, ${JSON.stringify(label)})'` : "";
+        const click = obj && obj.bbox ? `onclick="jumpToBbox(${Number(obj.page_number) || 1}, ${attrJson(obj.bbox)}, ${attrJson(label)})"` : "";
         const pgTag = obj && obj.page_number ? `<span>p.${obj.page_number}</span>` : "";
         html += `<div class="kv-box" ${click}><div class="kv-label"><span>${esc(label)}</span>${pgTag}</div><div class="kv-val">${isNum ? fmtNum(val) : val !== null ? esc(val) : '<span class="null-val">— (null)</span>'}</div></div>`;
       }
@@ -759,7 +769,7 @@ function renderInspectorSub() {
       if (items.length) {
         html += `<div class="tbl-wrap" style="max-height:360px;overflow:auto;"><table><thead><tr><th>#</th><th>p.</th><th>Description</th><th class="num">Qty</th><th class="num">Unit Price</th><th class="num">Amount</th></tr></thead><tbody>`;
         items.forEach((it, idx) => {
-          const click = it.bbox ? `style="cursor:pointer" onclick='jumpToBbox(${it.page_number || 1}, ${JSON.stringify(it.bbox)}, ${JSON.stringify(it.description || "row")})'` : "";
+          const click = it.bbox ? `style="cursor:pointer" onclick="jumpToBbox(${Number(it.page_number) || 1}, ${attrJson(it.bbox)}, ${attrJson(it.description || "row")})"` : "";
           html += `<tr ${click}><td class="muted">${idx + 1}</td><td class="mono">${it.page_number || 1}</td><td>${it.sku ? `<span class="mono muted">${esc(it.sku)}</span> ` : ""}${esc(it.description || "")}</td><td class="num">${it.quantity === null || it.quantity === undefined ? '<span class="null-val">null</span>' : esc(it.quantity) + (it.unit ? " " + esc(it.unit) : "")}</td><td class="num">${fmtNum(it.unit_price)}</td><td class="num"><strong>${fmtNum(it.amount)}</strong></td></tr>`;
         });
         html += "</tbody></table></div>";
@@ -802,7 +812,7 @@ function renderInspectorSub() {
             <tbody>${(t.rows || [])
               .map(
                 (r) =>
-                  `<tr style="cursor:pointer" onclick='jumpToBbox(${pg.page_number}, ${JSON.stringify(r.bbox)}, "Table row")'>${(r.cells || []).map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`
+                  `<tr style="cursor:pointer" onclick="jumpToBbox(${Number(pg.page_number) || 1}, ${attrJson(r.bbox)}, ${attrJson("Table row")})">${(r.cells || []).map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`
               )
               .join("")}</tbody>
           </table>
@@ -828,7 +838,7 @@ function renderInspectorSub() {
       ? warns
           .map(
             (w) => `
-        <div class="recon-card ${w.severity === "info" ? "recon-info" : "recon-warn"}" style="cursor:pointer;" onclick='jumpToBbox(${w.page_number || 1}, ${JSON.stringify(w.bbox)}, ${JSON.stringify(w.type)})'>
+        <div class="recon-card ${w.severity === "info" ? "recon-info" : "recon-warn"}" style="cursor:pointer;" onclick="jumpToBbox(${Number(w.page_number) || 1}, ${attrJson(w.bbox)}, ${attrJson(w.type || "warning")})">
           <div style="display:flex;justify-content:space-between;"><strong>${esc(w.type)}</strong><span class="mono small">p.${w.page_number || 1} · click to focus</span></div>
           <div class="small" style="margin-top:4px;">${esc(w.message)}</div>
         </div>`
@@ -874,7 +884,7 @@ function renderSampleQuestions(clientName) {
   document.getElementById("sample-questions").innerHTML = qs
     .map(
       (q) =>
-        `<button type="button" class="chip" onclick="useSampleQuestion(${JSON.stringify(q).replace(/'/g, "&apos;")})">✦ ${esc(q.length > 96 ? q.slice(0, 96) + "…" : q)}</button>`
+        `<button type="button" class="chip" onclick="useSampleQuestion(${attrJson(q)})">✦ ${esc(q.length > 96 ? q.slice(0, 96) + "…" : q)}</button>`
     )
     .join("");
 }
@@ -920,7 +930,7 @@ function renderSessionsList() {
   box.innerHTML = state.sessions
     .map(
       (s) =>
-        `<div class="session-item ${s.id === state.activeSessionId ? "active" : ""}" onclick="openChatSession('${esc(s.id)}')" title="${esc(s.title)}">💬 ${esc(s.title)}</div>`
+        `<div class="session-item ${s.id === state.activeSessionId ? "active" : ""}" onclick="openChatSession(${attrJson(s.id)})" title="${esc(s.title)}">💬 ${esc(s.title)}</div>`
     )
     .join("");
 }
@@ -1016,7 +1026,7 @@ function renderChatFeed() {
       ? `<div class="cit-list">${cits
           .map(
             (c, idx) =>
-              `<button type="button" class="cit-chip" onclick='openCitation(${JSON.stringify(c.document_id)}, ${c.page_number}, ${JSON.stringify(c.bbox)}, ${JSON.stringify(c.section_title || c.filename)})'>📄 [${idx + 1}] ${esc(c.filename)} · p.${c.page_number}${c.section_title ? " · " + esc(c.section_title.slice(0, 30)) : ""}</button>`
+              `<button type="button" class="cit-chip" onclick="openCitation(${attrJson(c.document_id)}, ${Number(c.page_number) || 1}, ${attrJson(c.bbox)}, ${attrJson(c.section_title || c.filename)})">📄 [${idx + 1}] ${esc(c.filename)} · p.${c.page_number}${c.section_title ? " · " + esc(c.section_title.slice(0, 30)) : ""}</button>`
           )
           .join("")}</div>` +
         cits
@@ -1068,7 +1078,7 @@ async function loadFirmAdmin() {
     document.getElementById("admin-clients-list").innerHTML = state.clients
       .map(
         (c) =>
-          `<div class="demo-card"><div><strong>${esc(c.name)}</strong><div class="small muted mono">${esc(c.id.slice(0, 13))}… · v${c.index_version} · ${c.counts.ready}/${c.counts.total} ready</div></div><button class="btn-sm btn-primary" onclick="onClientChange('${esc(c.id)}');switchTab('docs');">Open →</button></div>`
+          `<div class="demo-card"><div><strong>${esc(c.name)}</strong><div class="small muted mono">${esc(c.id.slice(0, 13))}… · v${c.index_version} · ${c.counts.ready}/${c.counts.total} ready</div></div><button class="btn-sm btn-primary" onclick="onClientChange(${attrJson(c.id)});switchTab('docs');">Open →</button></div>`
       )
       .join("");
 
@@ -1084,7 +1094,7 @@ async function loadFirmAdmin() {
           : state.clients
               .map(
                 (c) =>
-                  `<label class="small" style="margin-right:12px;cursor:pointer;"><input type="checkbox" ${u.client_ids.includes(c.id) ? "checked" : ""} onchange="toggleMemberClient('${esc(u.id)}', '${esc(c.id)}', this.checked, ${JSON.stringify(u.client_ids)})" /> ${esc(c.name)}</label>`
+                  `<label class="small" style="margin-right:12px;cursor:pointer;"><input type="checkbox" ${u.client_ids.includes(c.id) ? "checked" : ""} onchange="toggleMemberClient(${attrJson(u.id)}, ${attrJson(c.id)}, this.checked, ${attrJson(u.client_ids)})" /> ${esc(c.name)}</label>`
               )
               .join("");
         return `<tr><td><strong>${esc(u.full_name)}</strong></td><td class="mono">${esc(u.email)}</td><td><span class="badge badge-blue">${esc(u.role)}</span></td><td>${boxes}</td></tr>`;

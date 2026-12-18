@@ -84,6 +84,7 @@ During filing week, one large firm may drop 500 scanned bills at once while a so
 1. **Per-Firm Active-Job Concurrency Cap (implemented in prototype):**
    - `MAX_ACTIVE_JOBS_PER_FIRM` (default `2` per worker pool; e.g. `10` at production scale) guarantees one firm can never occupy all global worker slots.
    - The claim query (`_pick_fair_firm_order`) sorts eligible firms by **(fewest currently running jobs, oldest queued job)** — weighted fair queuing at the DB layer!
+   - On PostgreSQL, each firm claim runs inside a short transaction guarded by a per-firm `pg_advisory_xact_lock` (one firm lock per transaction, eliminating deadlock risk) before re-checking active count and executing `FOR UPDATE SKIP LOCKED`, preventing distributed worker pools from racing past `MAX_ACTIVE_JOBS_PER_FIRM`.
 2. **Tiered Queue Separation (Digital vs Vision):**
    - At scale, digital PDFs (< 0.2s/page, CPU-only) and scanned vision pages (~2–4s/page, external VLM) consume separate queues so an OCR backlog **never delays clean digital PDFs**.
 3. **Per-Firm OCR Token Bucket (Production):**
@@ -99,11 +100,11 @@ Practice Desk treats every external AI API as an unreliable dependency:
 
 1. **Circuit Breaker (`app/llm.py`):**
    - Tracks consecutive transient errors (`429`, `5xx`, timeouts). After `5` consecutive failures, opens for `60s` (`half_open` probe afterward).
-2. **Multi-Model Fallback Chain:**
-   - Primary (`gemini-3-flash-preview`) automatically falls back to lighter models (`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`) before tripping the breaker.
+2. **Multi-Model Fallback Chain (`app/config.py`, `app/llm.py`):**
+   - Vision OCR (`gemini-3-flash-preview`) and grounded Q&A / invoice structuring (`gemini-3.5-flash-lite`) automatically fall back across `gemini-3.1-flash-lite → gemini-3-flash-preview → gemini-flash-lite-latest` on retryable `429`/`5xx`/`404` responses before tripping the circuit breaker.
 3. **Extraction Path Under Outage:**
-   - **Digital PDFs** continue extracting and indexing at 100% speed (zero dependency on Vision OCR; embeddings degrade cleanly to lexical FTS5/`tsvector` on final retry attempt, then can be backfilled asynchronously when the embedding API recovers).
-   - **Vision/Scanned PDFs**: when Tesseract is available in the container, low-urgency or offline fallback produces searchable OCR + low-confidence flags; otherwise jobs remain safely `queued` with bounded exponential backoff (`next_run_at`) rather than failing permanently or spinning in an infinite loop.
+   - **Digital PDFs** continue extracting and indexing at 100% speed (zero dependency on Vision OCR; embeddings degrade cleanly to `lexical_only_fallback` on the final retry attempt and can be backfilled once the embedding API recovers).
+   - **Vision/Scanned PDFs**: on early attempts (`attempts < max_attempts`), transient LLM or open-breaker errors schedule `next_run_at` using `max(base_backoff, retry_after_s, breaker.cooldown_remaining_s())` so retries wait out a 60s breaker cooldown instead of burning all attempts immediately. If the outage persists through the final attempt (`attempts == max_attempts`), Vision OCR degrades gracefully to local Tesseract `ocr_fallback` (when installed) and attaches a `degraded_ocr_fallback` warning so reviewers know to verify the scan rather than losing the job silently.
 4. **Chat Path Under Outage:**
    - Retrieval continues via DB FTS + existing stored vectors (previously indexed documents stay 100% searchable!).
    - If the chat LLM breaker is open, `app/retrieval/qa.py` switches seamlessly to **extractive cited fallback** — returning verified top passages, party-graph facts, and exact clickable citations with a `degraded_mode: "llm_unavailable"` banner.

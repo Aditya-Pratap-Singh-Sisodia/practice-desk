@@ -133,15 +133,17 @@ Authentication accepts **either** an `httpOnly`, `SameSite=Lax` JWT session cook
 | `POST /api/clients` | Allow (own firm) | `403` | `403` | `403` | `403` |
 | `GET/POST/PUT /api/firm/members*` | Allow (own firm only) | `403` | `403` | `403` | `403` |
 | `GET /api/ops` | Allow (own firm) | `403` | `403` | `403` | `403` |
-| Upload / List / Inspect / Export / Page Image / Retry | Allow (any firm client) | Allow | **`403`** | Allow | **`403`** |
+| Upload / List / Inspect / Export / Page Image / Retry (failed only; `409` on ready/active) | Allow (any firm client) | Allow | **`403`** | Allow | **`403`** |
 | `DELETE /api/clients/{cid}/documents/{id}` | Allow | Allow | **`403`** | **`403`** | **`403`** |
 | Chat Sessions & `/chat/ask` | Allow | Allow | **`403`** | Allow | **`403`** |
 | Reuse Client A's `session_id` in Client B | **`403`** | **`403`** | **`403`** | **`403`** | **`403`** |
 
 **Defense in Depth:**
 1. Every `/api/clients/{client_id}/...` route depends on `require_client_access`, returning `ClientScope(firm_id, client_id, user)`.
-2. `scope.get_document(db, doc_id)` always filters `WHERE id = :doc_id AND firm_id = :firm_id AND client_id = :client_id`.
-3. `tests/test_tenancy_rbac.py::test_cross_firm_and_unassigned_same_firm_route_matrix` dynamically inspects `app.routes` and verifies **every** client-scoped route returns `403` to both cross-firm and same-firm unassigned callers.
+2. `scope.get_document(db, doc_id)` and page-image lookups always filter by `(firm_id, client_id)`.
+3. Production startup (`COOKIE_SECURE=true`) enforces `validate_security_config()`, refusing to boot with default/weak `JWT_SECRET`.
+4. Frontend (`app/static/app.js`) treats all uploaded document text as untrusted data: `esc()` escapes `& < > " '` and all inline handler arguments use `attrJson()` inside double-quoted attributes, preventing stored XSS via document content.
+5. `tests/test_tenancy_rbac.py::test_cross_firm_and_unassigned_same_firm_route_matrix` dynamically inspects `app.routes` and verifies **every** client-scoped route returns `403` to both cross-firm and same-firm unassigned callers.
 
 ---
 
@@ -154,7 +156,8 @@ stateDiagram-v2
     [*] --> Queued: HTTP 202 Upload / Manual Retry
     Queued --> Processing_Extracting: Fair Claim (attempts += 1, lease += 120s)
     Processing_Extracting --> Processing_Indexing: Pages & Extraction Committed
-    Processing_Extracting --> Queued: Transient Error & attempts < max_attempts (backoff 2s, 6s)
+    Processing_Extracting --> Queued: Transient Error & attempts < max_attempts (max(backoff, breaker_cooldown))
+    Processing_Extracting --> Processing_Indexing: Final-Attempt Vision Degrades to OCR Fallback
     Processing_Extracting --> Failed_Extraction: Permanent Error (Corrupt/Encrypted/PageLimit) OR attempts >= max_attempts
     Processing_Indexing --> Ready: Atomic Commit (Chunks + FTS + Parties + index_version += 1)
     Processing_Indexing --> Queued: Transient Error & attempts < max_attempts
@@ -170,10 +173,15 @@ stateDiagram-v2
 2. **Exact same bytes, same workspace, existing doc is `failed`:** re-queues the existing `document_id` (`requeued_from_failed: true`) without duplicating the document record.
 3. **Same filename, different bytes (including PNG vs rotated JPEG of the same scan):** different SHA-256 → creates a brand-new `document_id`. Filename is never a dedupe key.
 
-### Idempotency & Crash-Survival Rules
+### Idempotency, Lease Fencing & Crash-Survival Rules
 - **Increment `attempts` at claim time** (not on error), guaranteeing even a worker `SIGKILL` crash loop stops cleanly at `max_attempts = 3`.
-- **Stage 1 (`extraction`):** runs PDF parsing / Vision OCR / reconciliation *outside* any DB transaction, then opens a short transaction: `DELETE document_pages WHERE document_id = :id` → insert new pages → update `documents` metadata & `job.stage = 'indexing'`.
-- **Stage 2 (`indexing`):** chunks text/tables and calls Gemini `batchEmbedContents` *outside* any DB transaction, then opens **one atomic transaction**: `DELETE document_chunks / chunks_fts / document_parties` → insert fresh rows → flip `documents.status = 'ready'` → increment `client_workspaces.index_version += 1` → mark `processing_jobs.status = 'done'`.
+- **Safe retry gating (`POST /retry`):** Returns `409 Conflict` if the document is already `ready` (so previously indexed documents never disappear from search or leave stale cache entries) or already has an active `queued`/`running` job (preventing duplicate concurrent jobs). Only `failed` documents may be manually retried.
+- **Breaker-aware retry backoff & final-attempt fallback:** Transient LLM/429/breaker-open errors set `next_run_at = now + max(base_backoff, retry_after_s, breaker.cooldown_remaining_s())` so jobs do not exhaust retries during a 60s breaker cooldown. On the final attempt (`attempts == max_attempts`), Vision OCR degrades gracefully to local Tesseract `ocr_fallback` (emitting a `degraded_ocr_fallback` warning), mirroring embedding degradation to `lexical_only_fallback`.
+- **Distributed per-firm fairness:** On PostgreSQL, `claim_next_job` acquires a single-firm `pg_advisory_xact_lock` per short claim transaction (deadlock-free), re-checks the firm's active count against `MAX_ACTIVE_JOBS_PER_FIRM`, and claims with `FOR UPDATE SKIP LOCKED`.
+- **Commit-time lease fencing & mid-job deletion guard:** Both Stage 1 and Stage 2 commits (as well as `schedule_retry` and `fail_permanent`) lock the job row (`FOR UPDATE` on Postgres) and verify `job.status == 'running' AND job.lease_owner == worker_id` and that the `Document` still exists. A slow worker that lost its lease—or whose document was deleted mid-flight—aborts silently without overwriting newer work or scheduling spurious retries.
+- **Stage 1 (`extraction`):** runs PDF parsing / Vision OCR / reconciliation *outside* any DB transaction, then opens a short fenced transaction: `DELETE document_pages WHERE document_id = :id` → insert new pages → update `documents` metadata & `job.stage = 'indexing'`.
+- **Stage 2 (`indexing`):** chunks text/tables and calls Gemini `batchEmbedContents` *outside* any DB transaction, then opens **one atomic fenced transaction**: `DELETE document_chunks / chunks_fts / document_parties` → insert fresh rows → flip `documents.status = 'ready'` → increment `client_workspaces.index_version += 1` → mark `processing_jobs.status = 'done'`.
+- **No long DB transactions on `/chat/ask`:** Chat validation runs read-only, releases the DB transaction before external embedding/LLM HTTP calls, and creates the `ChatSession` + `ChatMessage` + `QueryLog` rows in one short commit afterward.
 - **What survives a restart:** All documents, raw blobs (`document_blobs`), job queue state, extracted pages, chunks, parties, and chat history live in PostgreSQL (Neon). On worker restart, `recover_stale_leases()` resets any `running` job whose `lease_until < now` back to `queued` (or `failed` if `attempts >= max_attempts`).
 
 ---

@@ -11,14 +11,14 @@ sequenceDiagram
     participant Gemini as Gemini API (Vision & Embed)
 
     User->>API: POST /api/clients/{cid}/documents (batch files + cookie + CSRF)
-    API->>API: require_client_access(firm_id, cid) + sniff magic bytes + SHA-256
+    API->>API: require_client_access(firm_id, cid) + atomic batch validation (bounded stream, magic bytes, quota, SHA-256)
     API->>DB: INSERT documents + document_blobs + processing_jobs (UNIQUE firm,cid,sha256)
     DB-->>API: Committed
     API-->>User: HTTP 202 Accepted {document_id, job_id, status: "queued"}
 
     Note over User,API: Meanwhile, previously Ready docs remain 100% searchable!
 
-    Worker->>DB: Fair claim (fewest active firm jobs, FOR UPDATE SKIP LOCKED, attempts++, lease+120s)
+    Worker->>DB: Fair claim (per-firm pg_advisory_xact_lock + FOR UPDATE SKIP LOCKED, attempts++, lease+120s)
     DB-->>Worker: job_id (stage = extraction)
     Worker->>DB: Read document_blobs (outside long write tx)
     Worker->>Worker: Page-level router: Tier 1 (PyMuPDF + gutter tables) vs Tier 2 (Orientation + Vision)
@@ -27,12 +27,12 @@ sequenceDiagram
         Gemini-->>Worker: Structured page JSON + [ymin,xmin,ymax,xmax] boxes
     end
     Worker->>Worker: Convert bboxes -> [x0,y0,x1,y1], parse structured invoice & reconcile math
-    Worker->>DB: Short TX: DELETE old pages -> INSERT document_pages -> UPDATE stage='indexing'
+    Worker->>DB: Fenced TX (verify lease & doc): DELETE old pages -> INSERT document_pages -> UPDATE stage='indexing'
 
     Worker->>Worker: Clause/table chunking + boilerplate tag + cross-refs + party graph
     Worker->>Gemini: batchEmbedContents (768-d normalized vectors)
     Gemini-->>Worker: Embeddings
-    Worker->>DB: Single Atomic TX: DELETE old chunks/parties -> INSERT chunks + parties -> status='ready' -> client.index_version += 1 -> job='done'
+    Worker->>DB: Fenced Atomic TX (verify lease & doc): DELETE old chunks/parties -> INSERT chunks + parties -> status='ready' -> client.index_version += 1 -> job='done'
     DB-->>Worker: Committed
 
     User->>API: Poll GET /api/clients/{cid}/documents
@@ -80,9 +80,11 @@ sequenceDiagram
     API->>Gemini: Embed query (or query_embed_cache HIT)
     API->>DB: Hybrid FTS + Ready chunks + cross-ref expansion + Party Graph (WHERE firm,cid,status='ready')
     API->>Cache: SET key -> ranked evidence & party facts (TTL 900s, max 500)
+    Note over API,DB: Read-only DB txn closed before external Gemini HTTP call (no write lock or idle-in-tx held)
     API->>Gemini: Grounded QA JSON prompt (<evidence> untrusted data tags)
     Gemini-->>API: {status, answer, claims[]}
     API->>API: Server-side quote verification against retrieved chunks
+    API->>DB: Short TX: INSERT chat_session (if new) + chat_messages + query_log
     API-->>User: Answer + Verified Citations + cache.status="MISS" (v3)
 
     User->>API: Repeat exact same question

@@ -2,6 +2,7 @@
 and crash recovery. Works on PostgreSQL (FOR UPDATE SKIP LOCKED) and SQLite."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 from datetime import datetime, timedelta, timezone
@@ -106,6 +107,13 @@ def _pick_fair_firm_order(db: Session, now: datetime, per_firm_cap: int) -> list
     return [fid for _, _, fid in eligible]
 
 
+def _firm_lock_key(firm_id: str) -> int:
+    """Deterministic signed 63-bit advisory lock key per firm_id for PostgreSQL."""
+    # Prefix namespace to avoid colliding with init_db()'s advisory lock (78602026).
+    digest = hashlib.sha256(f"pd-firm-claim:{firm_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF
+
+
 def claim_next_job(worker_id: str) -> str | None:
     """Atomically claim one due job respecting per-firm fairness caps. Returns job_id or None."""
     s = get_settings()
@@ -115,7 +123,24 @@ def claim_next_job(worker_id: str) -> str | None:
     if is_postgres():
         with session_scope() as db:
             firm_order = _pick_fair_firm_order(db, now, s.max_active_jobs_per_firm)
-            for fid in firm_order:
+
+        # Acquire one per-firm advisory lock per short transaction (at most 1 lock held -> deadlock-free)
+        # so concurrent worker processes cannot race past MAX_ACTIVE_JOBS_PER_FIRM.
+        for fid in firm_order:
+            with session_scope() as db:
+                db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _firm_lock_key(fid)})
+                active_now = int(
+                    db.scalar(
+                        select(func.count(ProcessingJob.id)).where(
+                            ProcessingJob.firm_id == fid,
+                            ProcessingJob.status == "running",
+                            ProcessingJob.lease_until >= now,
+                        )
+                    )
+                    or 0
+                )
+                if active_now >= s.max_active_jobs_per_firm:
+                    continue
                 row = db.execute(
                     text(
                         "SELECT id FROM processing_jobs "
@@ -190,12 +215,12 @@ def _mark_claimed(db: Session, job: ProcessingJob, worker_id: str, now: datetime
         doc.error_message = None
 
 
-def renew_lease(job_id: str, worker_id: str) -> None:
+def renew_lease(job_id: str, worker_id: str) -> bool:
     s = get_settings()
     now = _now()
     lease_until = now + timedelta(seconds=s.lease_seconds)
     with session_scope() as db:
-        db.execute(
+        res = db.execute(
             update(ProcessingJob)
             .where(
                 ProcessingJob.id == job_id,
@@ -204,18 +229,40 @@ def renew_lease(job_id: str, worker_id: str) -> None:
             )
             .values(lease_until=lease_until, updated_at=now)
         )
+        return res.rowcount == 1
 
 
-def schedule_retry(job_id: str, stage: str, error_code: str, error_message: str) -> bool:
+def schedule_retry(
+    job_id: str,
+    stage: str,
+    error_code: str,
+    error_message: str,
+    *,
+    worker_id: str | None = None,
+    min_delay_s: int = 0,
+) -> bool:
     """Schedule a bounded retry if attempts remain; otherwise mark permanently failed.
-    Returns True if requeued, False if exhausted and marked failed."""
+    When `worker_id` is supplied, enforces lease fencing so a stale worker that lost its
+    lease cannot overwrite the state of a job reclaimed by another worker.
+    Returns True if requeued, False if exhausted, fenced, or missing."""
     s = get_settings()
     now = _now()
     with session_scope() as db:
-        job = db.get(ProcessingJob, job_id)
+        stmt = select(ProcessingJob).where(ProcessingJob.id == job_id)
+        if is_postgres():
+            stmt = stmt.with_for_update()
+        job = db.scalar(stmt)
         if not job:
             return False
+        if worker_id is not None and (job.status != "running" or job.lease_owner != worker_id):
+            log.warning(
+                "schedule_retry_fenced job_id=%s worker=%s current_status=%s current_owner=%s",
+                job_id, worker_id, job.status, job.lease_owner,
+            )
+            return False
         doc = db.get(Document, job.document_id)
+        if not doc:
+            return False
         job.stage = stage
         job.lease_owner = None
         job.lease_until = None
@@ -224,16 +271,16 @@ def schedule_retry(job_id: str, stage: str, error_code: str, error_message: str)
 
         if job.attempts < job.max_attempts:
             schedule = s.backoff_schedule
-            delay = schedule[min(job.attempts - 1, len(schedule) - 1)] if schedule else 3
+            base_delay = schedule[min(job.attempts - 1, len(schedule) - 1)] if schedule else 3
+            delay = max(base_delay, int(min_delay_s or 0))
             job.status = "queued"
             job.next_run_at = now + timedelta(seconds=delay)
             _append_history(job, "retry_scheduled", f"in {delay}s ({error_code}: {error_message})")
-            if doc:
-                doc.status = "queued"
-                doc.stage = "queued"
-                doc.failed_stage = None
-                doc.error_code = error_code
-                doc.error_message = f"Transient error (retry {job.attempts}/{job.max_attempts} in {delay}s): {error_message}"[:400]
+            doc.status = "queued"
+            doc.stage = "queued"
+            doc.failed_stage = None
+            doc.error_code = error_code
+            doc.error_message = f"Transient error (retry {job.attempts}/{job.max_attempts} in {delay}s): {error_message}"[:400]
             log.warning(
                 "job_retry_scheduled job_id=%s stage=%s attempt=%s/%s delay=%ss",
                 job.id, stage, job.attempts, job.max_attempts, delay,
@@ -242,21 +289,36 @@ def schedule_retry(job_id: str, stage: str, error_code: str, error_message: str)
 
         job.status = "failed"
         _append_history(job, "failed_exhausted", f"{error_code}: {error_message}")
-        if doc:
-            doc.status = "failed"
-            doc.stage = "failed"
-            doc.failed_stage = stage
-            doc.error_code = error_code
-            doc.error_message = error_message[:500]
+        doc.status = "failed"
+        doc.stage = "failed"
+        doc.failed_stage = stage
+        doc.error_code = error_code
+        doc.error_message = error_message[:500]
         log.error("job_failed_exhausted job_id=%s stage=%s err=%s", job.id, stage, error_code)
         return False
 
 
-def fail_permanent(job_id: str, stage: str, error_code: str, error_message: str) -> None:
+def fail_permanent(
+    job_id: str,
+    stage: str,
+    error_code: str,
+    error_message: str,
+    *,
+    worker_id: str | None = None,
+) -> None:
     now = _now()
     with session_scope() as db:
-        job = db.get(ProcessingJob, job_id)
+        stmt = select(ProcessingJob).where(ProcessingJob.id == job_id)
+        if is_postgres():
+            stmt = stmt.with_for_update()
+        job = db.scalar(stmt)
         if not job:
+            return
+        if worker_id is not None and (job.status != "running" or job.lease_owner != worker_id):
+            log.warning(
+                "fail_permanent_fenced job_id=%s worker=%s current_status=%s current_owner=%s",
+                job_id, worker_id, job.status, job.lease_owner,
+            )
             return
         doc = db.get(Document, job.document_id)
         job.status = "failed"

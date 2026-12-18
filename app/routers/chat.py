@@ -136,8 +136,10 @@ def ask(
         doc = scope.get_document(db, body.document_id)
         scope_doc_id = doc.id
 
-    # Resolve or create chat session strictly bound to (firm_id, client_id, user_id).
-    sess: ChatSession | None = None
+    # Validate existing chat session strictly bound to (firm_id, client_id, user_id).
+    # Do NOT create/flush a new ChatSession before answer_question() so no DB write lock
+    # or open transaction is held across potentially slow embedding / LLM HTTP calls.
+    existing_session_id: str | None = None
     if body.session_id:
         sess = db.scalar(
             select(ChatSession).where(
@@ -152,37 +154,48 @@ def ask(
                 status_code=403,
                 detail="Cannot reuse a chat session from another client workspace or user",
             )
-    else:
-        sess = ChatSession(
-            firm_id=scope.firm_id,
-            client_id=scope.client_id,
-            user_id=scope.user.id,
-            title=body.question.strip()[:80],
-        )
-        db.add(sess)
-        db.flush()
+        existing_session_id = sess.id
+
+    firm_id = scope.firm_id
+    client_id = scope.client_id
+    user_id = scope.user.id
+    question = body.question.strip()
 
     result = answer_question(
         db,
-        firm_id=scope.firm_id,
-        client_id=scope.client_id,
-        query=body.question.strip(),
+        firm_id=firm_id,
+        client_id=client_id,
+        query=question,
         scope_doc_id=scope_doc_id,
         nocache=body.nocache,
     )
 
+    # Persist session (if new), messages, and query telemetry in one short write transaction.
+    if existing_session_id is None:
+        sess = ChatSession(
+            firm_id=firm_id,
+            client_id=client_id,
+            user_id=user_id,
+            title=question[:80],
+        )
+        db.add(sess)
+        db.flush()
+        session_id = sess.id
+    else:
+        session_id = existing_session_id
+
     user_msg = ChatMessage(
-        session_id=sess.id,
-        firm_id=scope.firm_id,
-        client_id=scope.client_id,
+        session_id=session_id,
+        firm_id=firm_id,
+        client_id=client_id,
         role="user",
-        content=body.question.strip(),
+        content=question,
         payload={"scope_document_id": scope_doc_id},
     )
     asst_msg = ChatMessage(
-        session_id=sess.id,
-        firm_id=scope.firm_id,
-        client_id=scope.client_id,
+        session_id=session_id,
+        firm_id=firm_id,
+        client_id=client_id,
         role="assistant",
         content=result["answer"],
         payload=result,
@@ -191,8 +204,8 @@ def ask(
     db.add(asst_msg)
     db.add(
         QueryLog(
-            firm_id=scope.firm_id,
-            client_id=scope.client_id,
+            firm_id=firm_id,
+            client_id=client_id,
             elapsed_ms=result["telemetry"]["total_ms"],
             cache_status=result["cache"]["status"],
             answer_status=result["status"],
@@ -201,8 +214,8 @@ def ask(
     db.commit()
 
     return {
-        "session_id": sess.id,
-        "client_id": scope.client_id,
+        "session_id": session_id,
+        "client_id": client_id,
         "scope_document_id": scope_doc_id,
         **result,
     }

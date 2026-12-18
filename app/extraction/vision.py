@@ -46,7 +46,12 @@ def _pil_to_png_bytes(img: Image.Image, max_side: int = 1600) -> bytes:
     return buf.getvalue()
 
 
-def detect_orientation_cw(img: Image.Image, *, skip_portrait_llm: bool = False) -> int:
+def detect_orientation_cw(
+    img: Image.Image,
+    *,
+    skip_portrait_llm: bool = False,
+    allow_ocr_fallback: bool = False,
+) -> int:
     """Detect clockwise rotation (0, 90, 180, 270) needed to make a scanned page upright."""
     # 1. Fast local Tesseract OSD if binary is installed (e.g. inside Docker / HF Spaces).
     if shutil.which("tesseract"):
@@ -92,7 +97,12 @@ def detect_orientation_cw(img: Image.Image, *, skip_portrait_llm: bool = False) 
             deg = int(parsed.get("rotation_cw", 0)) % 360
             if deg in (0, 90, 180, 270):
                 return deg
-        except (LLMUnavailableError, TransientLLMError):
+        except LLMUnavailableError:
+            return 0
+        except TransientLLMError:
+            if allow_ocr_fallback:
+                log.warning("orientation_prepass_degraded_on_final_attempt")
+                return 0
             raise
         except Exception as exc:
             log.warning("orientation_prepass_failed err=%s", exc)
@@ -136,10 +146,28 @@ Return compact JSON strictly matching:
 }"""
 
 
-def _tesseract_fallback(img: Image.Image, page_num: int, rotation_applied: int) -> dict[str, Any]:
+def _tesseract_fallback(
+    img: Image.Image,
+    page_num: int,
+    rotation_applied: int,
+    *,
+    degraded_reason: str | None = None,
+) -> dict[str, Any]:
     w, h = img.size
     lines: list[dict] = []
     flagged: list[dict] = []
+    if degraded_reason:
+        flagged.append(
+            {
+                "id": f"p{page_num}:degraded_ocr",
+                "page_number": page_num,
+                "bbox": [0.0, 0.0, 1000.0, 1000.0],
+                "reason": f"Vision OCR temporarily unavailable ({degraded_reason[:160]}); degraded to local OCR fallback on final attempt — review extracted fields.",
+                "partial_text": None,
+                "source": "system",
+                "degraded_ocr": True,
+            }
+        )
     if shutil.which("tesseract"):
         import pytesseract
 
@@ -198,16 +226,17 @@ def _tesseract_fallback(img: Image.Image, page_num: int, rotation_applied: int) 
         }
 
     # Neither Gemini nor Tesseract available (e.g. offline CI unit tests without OCR).
-    flagged.append(
-        {
-            "id": f"p{page_num}:flag1",
-            "page_number": page_num,
-            "bbox": [0.0, 0.0, 1000.0, 1000.0],
-            "reason": "Scanned/image page requires Vision OCR (configure GEMINI_API_KEY or Tesseract)",
-            "partial_text": None,
-            "source": "system",
-        }
-    )
+    if not degraded_reason:
+        flagged.append(
+            {
+                "id": f"p{page_num}:flag1",
+                "page_number": page_num,
+                "bbox": [0.0, 0.0, 1000.0, 1000.0],
+                "reason": "Scanned/image page requires Vision OCR (configure GEMINI_API_KEY or Tesseract)",
+                "partial_text": None,
+                "source": "system",
+            }
+        )
     return {
         "page_number": page_num,
         "route": "ocr_fallback",
@@ -221,9 +250,17 @@ def _tesseract_fallback(img: Image.Image, page_num: int, rotation_applied: int) 
     }
 
 
-def extract_vision_image(img: Image.Image, page_num: int, *, skip_portrait_llm: bool = False) -> dict[str, Any]:
+def extract_vision_image(
+    img: Image.Image,
+    page_num: int,
+    *,
+    skip_portrait_llm: bool = False,
+    allow_ocr_fallback: bool = False,
+) -> dict[str, Any]:
     s = get_settings()
-    rotation_cw = detect_orientation_cw(img, skip_portrait_llm=skip_portrait_llm)
+    rotation_cw = detect_orientation_cw(
+        img, skip_portrait_llm=skip_portrait_llm, allow_ocr_fallback=allow_ocr_fallback
+    )
     oriented = rotate_pil_cw(img, rotation_cw) if rotation_cw else img
     w, h = oriented.size
 
@@ -242,6 +279,11 @@ def extract_vision_image(img: Image.Image, page_num: int, *, skip_portrait_llm: 
         )
     except LLMUnavailableError:
         return _tesseract_fallback(oriented, page_num, rotation_cw)
+    except TransientLLMError as exc:
+        if not allow_ocr_fallback:
+            raise
+        log.warning("vision_ocr_degraded_on_final_attempt page=%s err=%s", page_num, exc)
+        return _tesseract_fallback(oriented, page_num, rotation_cw, degraded_reason=str(exc))
 
     lines: list[dict] = []
     for raw_ln in parsed.get("lines") or []:
@@ -362,13 +404,21 @@ def extract_vision_image(img: Image.Image, page_num: int, *, skip_portrait_llm: 
     }
 
 
-def extract_vision_pdf_page(doc: fitz.Document, page_idx: int, dpi: int = 200) -> dict[str, Any]:
+def extract_vision_pdf_page(
+    doc: fitz.Document,
+    page_idx: int,
+    dpi: int = 200,
+    *,
+    allow_ocr_fallback: bool = False,
+) -> dict[str, Any]:
     page = doc[page_idx]
     pix = page.get_pixmap(dpi=dpi)
     img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-    return extract_vision_image(img, page_num=page_idx + 1, skip_portrait_llm=True)
+    return extract_vision_image(
+        img, page_num=page_idx + 1, skip_portrait_llm=True, allow_ocr_fallback=allow_ocr_fallback
+    )
 
 
-def extract_vision_raw_image(raw_bytes: bytes) -> dict[str, Any]:
+def extract_vision_raw_image(raw_bytes: bytes, *, allow_ocr_fallback: bool = False) -> dict[str, Any]:
     img = open_image_safe(raw_bytes)
-    return extract_vision_image(img, page_num=1)
+    return extract_vision_image(img, page_num=1, allow_ocr_fallback=allow_ocr_fallback)

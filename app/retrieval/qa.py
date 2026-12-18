@@ -136,6 +136,7 @@ def _extractive_fallback_answer(
     party_facts: list[dict[str, Any]],
     index: dict[str, dict[str, Any]],
     reason: str,
+    client_id: str = "",
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """Deterministic grounded fallback when LLM is disabled or circuit breaker is open."""
     q_terms = meaningful_tokens(query)
@@ -158,7 +159,7 @@ def _extractive_fallback_answer(
         if matching_mfrs and not has_gst:
             names = ", ".join(sorted({p["legal_name"] for p in matching_mfrs if p.get("legal_name")}))
             top = evidence[0] if evidence else None
-            cits = [_format_citation(top, top["content"][:180])] if top else []
+            cits = [_format_citation(top, top["content"][:180], client_id=client_id)] if top else []
             return (
                 "not_found",
                 f"Not found in the indexed documents. The listed manufacturer ({names}) does not have a GSTIN stated in the indexed documents (supplier GSTINs are not attributed to the manufacturer).",
@@ -180,7 +181,7 @@ def _extractive_fallback_answer(
         cleaned = inj_re.sub("[redacted instruction-like text in document]", ev["content"])
         first_sent = re.sub(r"\s+", " ", cleaned).strip()[:limit]
         lines.append(f"• {ev['filename']} (p.{ev['page_number']}, {ev.get('section_title') or 'passage'}): {first_sent}")
-        cits.append(_format_citation(ev, first_sent[:160]))
+        cits.append(_format_citation(ev, first_sent[:160], client_id=client_id))
 
     if not cits:
         return "not_found", NOT_FOUND_TEXT, []
@@ -191,7 +192,13 @@ def _extractive_fallback_answer(
     return ans_status, "\n".join(lines), cits
 
 
-def _format_citation(src: dict[str, Any], quote: str) -> dict[str, Any]:
+def _format_citation(src: dict[str, Any], quote: str, client_id: str = "") -> dict[str, Any]:
+    cid = client_id or src.get("client_id") or ""
+    deep_link = (
+        f"#/c/{cid}/d/{src['document_id']}?page={src['page_number']}"
+        if cid
+        else f"#/d/{src['document_id']}?page={src['page_number']}"
+    )
     return {
         "evidence_id": src.get("evidence_id"),
         "document_id": src["document_id"],
@@ -202,7 +209,7 @@ def _format_citation(src: dict[str, Any], quote: str) -> dict[str, Any]:
         "parent_context": (src.get("parent_context") or src.get("snippet") or "")[:900],
         "bbox": src.get("bbox"),
         "chunk_id": src.get("chunk_id"),
-        "deep_link": f"#/d/{src['document_id']}?page={src['page_number']}",
+        "deep_link": deep_link,
     }
 
 
@@ -283,7 +290,7 @@ def answer_question(
 
     if not s.llm_enabled:
         st, ans, cits = _extractive_fallback_answer(
-            query, evidence, party_facts, ev_index, reason="GEMINI_API_KEY not set"
+            query, evidence, party_facts, ev_index, reason="GEMINI_API_KEY not set", client_id=client_id
         )
         return _finish(
             answer=ans,
@@ -303,6 +310,9 @@ def answer_question(
         f"RETRIEVED EVIDENCE (ONLY from Ready documents in this client workspace):\n{context_str}"
     )
 
+    # Release any read-only DB transaction before the potentially slow Gemini HTTP call.
+    db.commit()
+
     try:
         parsed, llm_meta = generate_json(
             prompt=user_prompt,
@@ -314,7 +324,7 @@ def answer_question(
     except (LLMUnavailableError, TransientLLMError) as exc:
         log.warning("qa_llm_degraded err=%s", exc)
         st, ans, cits = _extractive_fallback_answer(
-            query, evidence, party_facts, ev_index, reason="LLM temporarily unavailable"
+            query, evidence, party_facts, ev_index, reason="LLM temporarily unavailable", client_id=client_id
         )
         return _finish(
             answer=ans,
@@ -356,7 +366,7 @@ def answer_question(
         ckey = (src["document_id"], int(src["page_number"]), effective_quote[:60])
         if ckey not in seen_cit_keys:
             seen_cit_keys.add(ckey)
-            verified_citations.append(_format_citation(src, effective_quote))
+            verified_citations.append(_format_citation(src, effective_quote, client_id=client_id))
 
     # Gate 2: If model claimed "answered" but zero citations verified, refuse honestly!
     if ans_status != "not_found" and not verified_citations:

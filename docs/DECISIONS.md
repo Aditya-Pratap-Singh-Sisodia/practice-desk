@@ -28,6 +28,10 @@ Concise record of the key trade-offs made in Practice Desk so every choice is tr
 - **Context:** Caching final LLM answers risks freezing a suboptimal phrasing or bypassing model/prompt updates, whereas skipping caching wastes embedding and DB retrieval work on repeated queries.
 - **Decision:** Cache (a) query embeddings and (b) retrieved ranked context + cross-refs + party facts, keyed by `firm_id | client_id | scope_doc_id | workspace_index_version | embed_model | chat_model | prompt_version | top_k | norm_query`. Incrementing `index_version` atomically inside the `status='ready'` (and `DELETE`) commit makes stale evidence structurally impossible.
 
+### ADR-07: Lease Fencing, Breaker-Aligned Backoff & Untrusted-Data UI Hardening
+- **Context:** In multi-worker production setups, a paused worker can lose its lease and wake up to commit stale pages, a 60s circuit breaker outage would burn short 2s/6s retries before recovery, and raw document strings rendered inside inline JS attributes risk stored XSS.
+- **Decision:** Every worker stage commit and failure handler re-checks `job.status == 'running' AND job.lease_owner == worker_id` (`FOR UPDATE` on Postgres) and document existence before writing; transient LLM retries respect `breaker.cooldown_remaining_s()` and degrade Vision OCR to local Tesseract fallback on the final attempt; `POST /retry` returns `409 Conflict` for `ready` or active jobs; and the SPA encodes all inline-handler arguments via `attrJson()` (`esc(JSON.stringify(v))` with single quotes escaped) inside double-quoted attributes.
+
 ### Known Limitations & Next Steps
 1. **Scanned-page bounding-box precision:** Vision bounding boxes (`bbox_source: "vlm"`) are approximate (~±1–2%). Next step: align VLM tokens with Tesseract/PaddleOCR word polygons for pixel-exact highlights and per-field confidence scores.
 2. **In-process cache across multiple API replicas:** The prototype uses an in-process LRU+TTL cache; horizontally scaling the API tier requires swapping the `ScopedLRUCache` backend to Redis with the exact same `index_version`-prefixed keys.

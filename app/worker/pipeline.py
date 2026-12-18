@@ -14,7 +14,7 @@ from sqlalchemy import delete, select, text, update
 
 from ..config import get_settings
 from ..db import is_postgres, session_scope
-from ..llm import LLMUnavailableError, TransientLLMError, embed_texts, pack_embedding
+from ..llm import LLMUnavailableError, TransientLLMError, breaker, embed_texts, pack_embedding
 from ..models import (
     ClientWorkspace,
     Document,
@@ -37,10 +37,33 @@ class PermanentExtractionError(RuntimeError):
 
 
 class TransientPipelineError(RuntimeError):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, retry_after_s: int = 0) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.retry_after_s = retry_after_s
+
+
+class LeaseLostError(RuntimeError):
+    """Raised when a worker discovers at commit time that its lease was lost or the document was deleted."""
+
+
+def _assert_lease_and_doc(db, job_id: str, doc_id: str, worker_id: str) -> tuple[ProcessingJob, Document]:
+    """Fence stage commits: lock job row (FOR UPDATE on Postgres) and verify this worker still
+    owns the active running lease AND the document still exists."""
+    stmt = select(ProcessingJob).where(ProcessingJob.id == job_id)
+    if is_postgres():
+        stmt = stmt.with_for_update()
+    job = db.scalar(stmt)
+    if not job or job.status != "running" or job.lease_owner != worker_id:
+        raise LeaseLostError(
+            f"Worker {worker_id} lost lease on job {job_id} "
+            f"(status={job.status if job else None}, owner={job.lease_owner if job else None})"
+        )
+    doc = db.get(Document, doc_id)
+    if not doc:
+        raise LeaseLostError(f"Document {doc_id} was deleted while job {job_id} was running")
+    return job, doc
 
 
 def _now() -> datetime:
@@ -55,7 +78,9 @@ def process_job(job_id: str, worker_id: str) -> None:
     def _heartbeat() -> None:
         while not stop_hb.wait(hb_interval):
             try:
-                renew_lease(job_id, worker_id)
+                if not renew_lease(job_id, worker_id):
+                    log.warning("heartbeat_lease_lost job_id=%s worker=%s", job_id, worker_id)
+                    break
             except Exception as exc:
                 log.warning("heartbeat_failed job_id=%s err=%s", job_id, exc)
 
@@ -66,16 +91,22 @@ def process_job(job_id: str, worker_id: str) -> None:
     try:
         with session_scope() as db:
             job = db.get(ProcessingJob, job_id)
-            if not job:
+            if not job or job.status != "running" or job.lease_owner != worker_id:
                 return
             doc = db.get(Document, job.document_id)
             blob = db.get(DocumentBlob, job.document_id)
-            if not doc or not blob:
-                fail_permanent(job_id, job.stage, "MISSING_BLOB", "Document record or raw bytes missing")
+            if not doc:
+                log.info("job_aborted_doc_deleted job_id=%s doc_id=%s", job_id, job.document_id)
+                return
+            if not blob:
+                fail_permanent(
+                    job_id, job.stage, "MISSING_BLOB", "Document record or raw bytes missing", worker_id=worker_id
+                )
                 return
             current_stage = job.stage
             job_meta = {
                 "job_id": job.id,
+                "worker_id": worker_id,
                 "document_id": doc.id,
                 "firm_id": doc.firm_id,
                 "client_id": doc.client_id,
@@ -94,15 +125,32 @@ def process_job(job_id: str, worker_id: str) -> None:
         if current_stage == "indexing":
             _run_indexing_stage(job_meta)
 
+    except LeaseLostError as exc:
+        log.warning("worker_fenced_abort job_id=%s worker=%s stage=%s reason=%s", job_id, worker_id, current_stage, exc)
     except PermanentExtractionError as exc:
-        fail_permanent(job_id, current_stage, exc.code, exc.message)
+        fail_permanent(job_id, current_stage, exc.code, exc.message, worker_id=worker_id)
     except TransientPipelineError as exc:
-        schedule_retry(job_id, current_stage, exc.code, exc.message)
+        schedule_retry(
+            job_id,
+            current_stage,
+            exc.code,
+            exc.message,
+            worker_id=worker_id,
+            min_delay_s=exc.retry_after_s,
+        )
     except TransientLLMError as exc:
-        schedule_retry(job_id, current_stage, "LLM_TRANSIENT", str(exc))
+        delay_floor = max(exc.retry_after_s or 0, breaker.cooldown_remaining_s())
+        schedule_retry(
+            job_id,
+            current_stage,
+            "LLM_TRANSIENT",
+            str(exc),
+            worker_id=worker_id,
+            min_delay_s=delay_floor,
+        )
     except Exception as exc:
         log.exception("unexpected_pipeline_error job_id=%s stage=%s", job_id, current_stage)
-        schedule_retry(job_id, current_stage, "UNEXPECTED_ERROR", str(exc))
+        schedule_retry(job_id, current_stage, "UNEXPECTED_ERROR", str(exc), worker_id=worker_id)
     finally:
         stop_hb.set()
         hb_thread.join(timeout=2)
@@ -125,14 +173,16 @@ def _run_extraction_stage(meta: dict) -> None:
         filename=meta["filename"],
         content_type=meta["content_type"],
         document_id=meta["document_id"],
+        allow_ocr_fallback=(meta["attempts"] >= meta["max_attempts"]),
     )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     proc_meta = dict(result.get("processing_meta") or {})
     proc_meta["extraction_ms"] = elapsed_ms
 
-    # Idempotent short write transaction: wipe any partial pages from an interrupted attempt first.
+    # Idempotent fenced write transaction: verify lease & doc existence before mutating anything.
     with session_scope() as db:
+        job, doc = _assert_lease_and_doc(db, meta["job_id"], meta["document_id"], meta["worker_id"])
         db.execute(delete(DocumentPage).where(DocumentPage.document_id == meta["document_id"]))
         for p in result["pages"]:
             db.add(
@@ -151,19 +201,15 @@ def _run_extraction_stage(meta: dict) -> None:
                     flagged_regions=p.get("flagged_regions", []),
                 )
             )
-        doc = db.get(Document, meta["document_id"])
-        job = db.get(ProcessingJob, meta["job_id"])
-        if doc:
-            doc.page_count = len(result["pages"])
-            doc.doc_type = result.get("doc_type", "other")
-            doc.extraction = result.get("extraction")
-            doc.warnings = result.get("warnings", [])
-            doc.processing_meta = proc_meta
-            doc.stage = "indexing"
-        if job:
-            job.stage = "indexing"
-            job.updated_at = _now()
-            _append_history(job, "extraction_complete", f"{len(result['pages'])} pages in {elapsed_ms}ms")
+        doc.page_count = len(result["pages"])
+        doc.doc_type = result.get("doc_type", "other")
+        doc.extraction = result.get("extraction")
+        doc.warnings = result.get("warnings", [])
+        doc.processing_meta = proc_meta
+        doc.stage = "indexing"
+        job.stage = "indexing"
+        job.updated_at = _now()
+        _append_history(job, "extraction_complete", f"{len(result['pages'])} pages in {elapsed_ms}ms")
 
 
 def _run_indexing_stage(meta: dict) -> None:
@@ -188,7 +234,9 @@ def _run_indexing_stage(meta: dict) -> None:
                 .order_by(DocumentPage.page_number.asc())
             ).all()
         )
-        if not doc or not pages:
+        if not doc:
+            raise LeaseLostError(f"Document {meta['document_id']} was deleted before indexing")
+        if not pages:
             raise PermanentExtractionError("NO_PAGES", "No extracted pages available to index")
         doc_snapshot = {
             "id": doc.id,
@@ -238,8 +286,9 @@ def _run_indexing_stage(meta: dict) -> None:
     proc_meta["party_count"] = len(parties_data)
     proc_meta["embed_mode"] = embed_mode
 
-    # Single atomic transaction: replace chunks + FTS5 + parties + status=ready + index_version += 1.
+    # Single atomic fenced transaction: verify lease & doc -> replace chunks + FTS5 + parties + status=ready + index_version += 1.
     with session_scope() as db:
+        job, doc = _assert_lease_and_doc(db, meta["job_id"], meta["document_id"], meta["worker_id"])
         db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == meta["document_id"]))
         db.execute(delete(DocumentParty).where(DocumentParty.document_id == meta["document_id"]))
         if not is_postgres():
@@ -303,15 +352,13 @@ def _run_indexing_stage(meta: dict) -> None:
             )
 
         now = _now()
-        doc = db.get(Document, meta["document_id"])
-        if doc:
-            doc.status = "ready"
-            doc.stage = "ready"
-            doc.failed_stage = None
-            doc.error_code = None
-            doc.error_message = None
-            doc.processing_meta = proc_meta
-            doc.ready_at = now
+        doc.status = "ready"
+        doc.stage = "ready"
+        doc.failed_stage = None
+        doc.error_code = None
+        doc.error_message = None
+        doc.processing_meta = proc_meta
+        doc.ready_at = now
 
         # Atomic workspace index_version increment -> invalidates any stale retrieval cache keys.
         db.execute(
@@ -320,14 +367,12 @@ def _run_indexing_stage(meta: dict) -> None:
             .values(index_version=ClientWorkspace.index_version + 1)
         )
 
-        job = db.get(ProcessingJob, meta["job_id"])
-        if job:
-            job.status = "done"
-            job.lease_owner = None
-            job.lease_until = None
-            job.last_error = None
-            job.updated_at = now
-            _append_history(job, "ready", f"{len(chunk_objs)} chunks, {len(parties_data)} parties ({embed_mode})")
+        job.status = "done"
+        job.lease_owner = None
+        job.lease_until = None
+        job.last_error = None
+        job.updated_at = now
+        _append_history(job, "ready", f"{len(chunk_objs)} chunks, {len(parties_data)} parties ({embed_mode})")
 
     log.info(
         "document_ready doc_id=%s chunks=%s parties=%s mode=%s ms=%s",

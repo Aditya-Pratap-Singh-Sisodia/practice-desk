@@ -7,5 +7,4 @@ data/
 *.db
 *.db-wal
 *.db-shm
-demo_fixtures/
 eval/out/

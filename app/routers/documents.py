@@ -88,6 +88,36 @@ def _serialize_doc_summary(doc: Document, job: ProcessingJob | None) -> dict:
     }
 
 
+async def _read_bounded(upload: UploadFile, max_bytes: int, filename: str) -> bytes:
+    """Read an uploaded file in chunks, rejecting oversized payloads before buffering the whole stream."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File '{filename}' exceeds the {max_bytes // (1024 * 1024)} MB limit",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _has_active_job(db: Session, doc_id: str) -> bool:
+    return bool(
+        db.scalar(
+            select(func.count(ProcessingJob.id)).where(
+                ProcessingJob.document_id == doc_id,
+                ProcessingJob.status.in_(("queued", "running")),
+            )
+        )
+    )
+
+
 @router.post("", status_code=status.HTTP_202_ACCEPTED)
 async def upload_documents(
     files: list[UploadFile] = File(...),
@@ -111,6 +141,23 @@ async def upload_documents(
         )
 
     fault_val = simulate_transient_failure if s.allow_fault_injection else None
+
+    # Pass 1: Validate every file in the batch before writing anything to the DB (atomic validation).
+    validated: list[tuple[str, bytes, str, str]] = []
+    for upload in files:
+        filename = (upload.filename or "untitled").strip()[:260]
+        raw = await _read_bounded(upload, s.max_file_bytes, filename)
+        if not raw:
+            raise HTTPException(status_code=400, detail=f"File '{filename}' is empty")
+        sniffed = _sniff_content_type(raw, filename)
+        if not sniffed:
+            raise HTTPException(
+                status_code=415,
+                detail=f"Unsupported file format for '{filename}'. Accepted magic bytes: PDF, PNG, JPEG.",
+            )
+        digest = hashlib.sha256(raw).hexdigest()
+        validated.append((filename, raw, sniffed, digest))
+
     current_count = int(
         db.scalar(
             select(func.count(Document.id)).where(
@@ -120,27 +167,26 @@ async def upload_documents(
         )
         or 0
     )
+    batch_digests = list({d for _, _, _, d in validated})
+    existing_digests = set(
+        db.scalars(
+            select(Document.sha256).where(
+                Document.firm_id == scope.firm_id,
+                Document.client_id == scope.client_id,
+                Document.sha256.in_(batch_digests),
+            )
+        ).all()
+    )
+    new_unique_count = len([d for d in batch_digests if d not in existing_digests])
+    if current_count + new_unique_count > s.max_docs_per_client:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Workspace document limit reached ({s.max_docs_per_client} documents per client workspace)",
+        )
 
+    # Pass 2: Persist validated files and enqueue background jobs.
     results: list[dict] = []
-    for upload in files:
-        filename = (upload.filename or "untitled").strip()[:260]
-        raw = await upload.read()
-        if not raw:
-            raise HTTPException(status_code=400, detail=f"File '{filename}' is empty")
-        if len(raw) > s.max_file_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File '{filename}' exceeds the {s.max_file_bytes // (1024 * 1024)} MB limit",
-            )
-        sniffed = _sniff_content_type(raw, filename)
-        if not sniffed:
-            raise HTTPException(
-                status_code=415,
-                detail=f"Unsupported file format for '{filename}'. Accepted magic bytes: PDF, PNG, JPEG.",
-            )
-
-        digest = hashlib.sha256(raw).hexdigest()
-
+    for filename, raw, sniffed, digest in validated:
         existing = db.scalar(
             select(Document).where(
                 Document.firm_id == scope.firm_id,
@@ -150,7 +196,7 @@ async def upload_documents(
         )
 
         if existing:
-            if existing.status == "failed":
+            if existing.status == "failed" and not _has_active_job(db, existing.id):
                 # Re-uploading exact bytes of a previously failed document safely retries it without creating a duplicate row.
                 existing.status = "queued"
                 existing.stage = "queued"
@@ -193,12 +239,6 @@ async def upload_documents(
                 }
             )
             continue
-
-        if current_count >= s.max_docs_per_client:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Workspace document limit reached ({s.max_docs_per_client} documents per client workspace)",
-            )
 
         doc = Document(
             firm_id=scope.firm_id,
@@ -388,6 +428,8 @@ def get_page_image(
     pg = db.scalar(
         select(DocumentPage).where(
             DocumentPage.document_id == doc.id,
+            DocumentPage.firm_id == scope.firm_id,
+            DocumentPage.client_id == scope.client_id,
             DocumentPage.page_number == page_number,
         )
     )
@@ -420,14 +462,37 @@ def retry_document(
     scope: ClientScope = Depends(require_client_access),
     db: Session = Depends(get_db),
 ):
-    """Manually retry a failed document (or re-run extraction/indexing idempotently)."""
+    """Manually retry a failed document idempotently.
+    Returns 409 Conflict if the document is Ready (to keep indexed docs searchable and cache consistent)
+    or already has an active queued/running job."""
     s = get_settings()
     doc = scope.get_document(db, doc_id)
+
+    if _has_active_job(db, doc.id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document already has an active queued or running processing job",
+        )
+    if doc.status == "ready":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document is already Ready and searchable; retry is only allowed for Failed documents",
+        )
+    if doc.status != "failed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Document in status '{doc.status}' cannot be retried",
+        )
+
     start_stage = stage or doc.failed_stage or "extraction"
     if start_stage == "indexing":
         # Verify pages exist before resuming at indexing; otherwise start from extraction.
         has_pages = db.scalar(
-            select(func.count(DocumentPage.id)).where(DocumentPage.document_id == doc.id)
+            select(func.count(DocumentPage.id)).where(
+                DocumentPage.document_id == doc.id,
+                DocumentPage.firm_id == scope.firm_id,
+                DocumentPage.client_id == scope.client_id,
+            )
         )
         if not has_pages:
             start_stage = "extraction"

@@ -286,6 +286,8 @@ def retrieve_evidence(
         )
         qvec, embed_cache_status = query_embed_cache.get(ekey, bypass=nocache)
         if qvec is None:
+            # Close read-only DB transaction before external embedding HTTP call (avoids idle-in-transaction).
+            db.commit()
             try:
                 vecs = embed_texts([query], task_type="RETRIEVAL_QUERY")
                 if vecs:

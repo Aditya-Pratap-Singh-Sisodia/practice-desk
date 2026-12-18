@@ -36,6 +36,7 @@ def extract_document(
     filename: str,
     content_type: str,
     document_id: str,
+    allow_ocr_fallback: bool = False,
 ) -> dict[str, Any]:
     s = get_settings()
     pages: list[dict[str, Any]] = []
@@ -67,7 +68,7 @@ def extract_document(
             for idx in range(doc.page_count):
                 page = doc[idx]
                 if _page_needs_vision(page):
-                    pg_data = extract_vision_pdf_page(doc, idx)
+                    pg_data = extract_vision_pdf_page(doc, idx, allow_ocr_fallback=allow_ocr_fallback)
                 else:
                     pg_data = extract_digital_page(raw_bytes, doc, idx)
                 pages.append(pg_data)
@@ -76,7 +77,7 @@ def extract_document(
             doc.close()
     elif content_type in ("image/png", "image/jpeg"):
         try:
-            pg_data = extract_vision_raw_image(raw_bytes)
+            pg_data = extract_vision_raw_image(raw_bytes, allow_ocr_fallback=allow_ocr_fallback)
         except PermanentExtractionError:
             raise
         except Exception as exc:
